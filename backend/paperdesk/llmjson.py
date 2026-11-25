@@ -134,7 +134,13 @@ async def ask_json(
         try:
             return extract_json(res.text)
         except ValueError as exc:
-            last_err = exc
+            # 长术语表/分析结果有时只差最后一个括号就被输出上限截断。
+            # 已经闭合的数组元素是可信的，保留它们交给调用方继续做字段和原文核验，
+            # 不要把整次任务判成“模型返回非法 JSON”。
+            try:
+                return repair_truncated_json(res.text)
+            except ValueError:
+                last_err = exc
             messages = [*messages, {"role": "assistant", "content": res.text[:3000]},
                         {"role": "user", "content": "上一次输出不是合法 JSON。请只输出一个 JSON，不要任何其它文字。"}]
     raise LLMError("provider_error", "模型返回的内容无法解析为 JSON，请稍后重试。") from last_err

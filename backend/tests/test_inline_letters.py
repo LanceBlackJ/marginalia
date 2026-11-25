@@ -38,3 +38,20 @@ def test_existing_math_is_kept_in_order_and_words_are_not_touched(tmp_path):
     p = ParsedPassage(0, 1, "paragraph", "the size N and rate s of a network", (50, 85, 400, 110), 0, "mineru", [], runs)
     il.add_letters_safe(_Doc([p]), path)
     assert [r["src"] for r in p.math] == ["N", "s", "network"]  # 按在文字里的先后排好
+
+
+def test_italic_articles_are_not_added_as_inline_math(tmp_path):
+    path = tmp_path / "italic-articles.pdf"
+    d = pymupdf.open()
+    pg = d.new_page()
+    text = "We use a tuple to denote a mistake"
+    x = 60
+    for word in text.split(" "):
+        value = word + " "
+        font = "tiit" if word == "a" else "helv"
+        pg.insert_text((x, 100), value, fontsize=11, fontname=font)
+        x += pymupdf.get_text_length(value, fontname=font, fontsize=11)
+    d.save(path)
+    p = ParsedPassage(0, 1, "paragraph", text, (50, 85, 400, 110), 0, "mineru", [], [])
+    il.add_letters_safe(_Doc([p]), path)
+    assert p.math == []

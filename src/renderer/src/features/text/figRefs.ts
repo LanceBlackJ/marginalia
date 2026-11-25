@@ -16,9 +16,9 @@ export interface FigRef {
 
 const HEAD = /\b((?:Extended Data |Supplementary |Supp\.? )?)(Figs?\.?|Figures?|FIGS?\.?|FIGURES?|Tables?|TABLES?)\s*(?=[A-Z]?\d)/g
 const HEAD_ZH = /(扩展数据|补充|附)?(图|表)[\s ]*(?=[A-Z]?\d)/g
-const NUM = /^([A-Z]?\d{1,3})(?:[a-z](?:\s*[,–-]\s*[a-z])*)?/
+const NUM = /^([A-Z]?\d{1,3})(?:(?:\s*[\(\[]\s*([a-h])\s*[\)\]])|([a-h]))?/i
 // “Figs. 2 and 3”“Tables 1, 2”：复数后面跟着的其它编号
-const MORE = /^\s*(?:,|and|&|–|-)\s*([A-Z]?\d{1,3})(?:[a-z](?:\s*[,–-]\s*[a-z])*)?/
+const MORE = /^\s*(?:,|and|&|–|-)+\s*([A-Z]?\d{1,3})(?:(?:\s*[\(\[]\s*([a-h])\s*[\)\]])|([a-h]))?/i
 
 function prefixOf(p: string): string {
   const t = p.trim().toLowerCase()
@@ -30,10 +30,17 @@ function prefixOf(p: string): string {
 /** 图注里的标签（“Fig. 2”“Figure 2”“Table 3”“Extended Data Fig. 1”）规范成同样的键；不是图表标签返回 null。 */
 export function labelKey(label: string | null | undefined): string | null {
   if (!label) return null
-  const m = /^\s*((?:Extended Data |Supplementary |Supp\.? )?)(Figs?\.?|Figures?|Tables?)\s*([A-Z]?\d{1,3})/i.exec(label)
+  const m = /^\s*((?:Extended Data |Supplementary |Supp\.? )?)(Figs?\.?|Figures?|Tables?)\s*([A-Z]?\d{1,3})(?:(?:\s*[\(\[]\s*([a-z])\s*[\)\]])|([a-z]))?/i.exec(label)
   if (!m) return null
   const kind = /^t/i.test(m[2]) ? 'table' : 'fig'
-  return `${prefixOf(m[1])}${kind} ${m[3].toUpperCase()}`
+  const panel = (m[4] || m[5] || '').toLowerCase()
+  return `${prefixOf(m[1])}${kind} ${m[3].toUpperCase()}${panel}`
+}
+
+/** 将“fig 2a”拆成逻辑图键“fig 2”和子图编号“a”。 */
+export function splitPanelKey(key: string): { base: string; panel: string | null } {
+  const m = /^(.*\d)([a-h])$/i.exec(key.trim())
+  return m ? { base: m[1], panel: m[2].toLowerCase() } : { base: key, panel: null }
 }
 
 export function findFigRefs(text: string): FigRef[] {
@@ -46,14 +53,16 @@ export function findFigRefs(text: string): FigRef[] {
     let pos = m.index + m[0].length
     const first = NUM.exec(text.slice(pos))
     if (!first) continue
-    out.push({ start: m.index, end: pos + first[0].length, kind, key: `${prefixOf(m[1])}${kind} ${first[1].toUpperCase()}` })
+    const firstPanel = (first[2] || first[3] || '').toLowerCase()
+    out.push({ start: m.index, end: pos + first[0].length, kind, key: `${prefixOf(m[1])}${kind} ${first[1].toUpperCase()}${firstPanel}` })
     pos += first[0].length
     if (plural) {
       for (;;) {
         const more = MORE.exec(text.slice(pos))
         if (!more) break
         const nStart = pos + more[0].indexOf(more[1])
-        out.push({ start: nStart, end: pos + more[0].length, kind, key: `${prefixOf(m[1])}${kind} ${more[1].toUpperCase()}` })
+        const panel = (more[2] || more[3] || '').toLowerCase()
+        out.push({ start: nStart, end: pos + more[0].length, kind, key: `${prefixOf(m[1])}${kind} ${more[1].toUpperCase()}${panel}` })
         pos += more[0].length
       }
     }
@@ -67,7 +76,8 @@ export function findFigRefs(text: string): FigRef[] {
     const pos = m.index + m[0].length
     const first = NUM.exec(text.slice(pos))
     if (!first) continue
-    out.push({ start: m.index, end: pos + first[0].length, kind, key: `${prefix}${kind} ${first[1].toUpperCase()}` })
+    const firstPanel = (first[2] || first[3] || '').toLowerCase()
+    out.push({ start: m.index, end: pos + first[0].length, kind, key: `${prefix}${kind} ${first[1].toUpperCase()}${firstPanel}` })
     HEAD_ZH.lastIndex = pos + first[0].length
   }
   return out.sort((a, b) => a.start - b.start)

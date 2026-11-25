@@ -15,6 +15,8 @@ export interface Region {
   /** 这块区域还对应哪些段落（表格主体的各行文字） */
   extraOrds: number[]
   label: string | null
+  /** 复合图子图标签；整图区域为空。 */
+  panel?: string | null
 }
 
 export function buildRegions(
@@ -30,7 +32,12 @@ export function buildRegions(
   for (const f of figuresByCaption.values()) {
     // 解析阶段标成表的区域，如果已有更精确的表格识别项（来自图注推断）就用后者
     if (f.kind === 'table' && f.caption_ord !== null && tableCaptions.has(f.caption_ord)) continue
-    out.push({ kind: f.kind === 'table' ? 'table' : 'figure', id: f.id, page: f.page, bbox: f.bbox, ord: f.caption_ord, extraOrds: [], label: f.label })
+    out.push({ kind: f.kind === 'table' ? 'table' : 'figure', id: f.id, page: f.page, bbox: f.bbox, ord: f.caption_ord, extraOrds: [], label: f.label, panel: null })
+    // 复合图仍保留整图区域，但在其上叠加更小的子图区域；点 PDF 中的 (a)/(b)/(c)
+    // 时，regionAtPoint 会优先选面积更小的子图框，从而定位到对应子图。
+    for (const panel of f.panels ?? []) {
+      out.push({ kind: 'figure', id: f.id, page: f.page, bbox: panel.bbox, ord: null, extraOrds: [], label: `${f.label ?? '图'}${panel.label}`, panel: panel.label })
+    }
   }
   for (const t of tablesByCaption.values()) {
     out.push({ kind: 'table', id: t.caption_ord, page: t.page, bbox: t.bbox, ord: t.caption_ord, extraOrds: t.body_ords, label: t.label })

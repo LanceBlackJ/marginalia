@@ -58,3 +58,12 @@ def test_too_few_terms_is_a_reported_failure():
 
     assert glossary._clean({"terms": [{"term": "A", "plain": "x"}]}, {})["terms"][0]["in_paper"] is False
     assert glossary._clean({"terms": [{"term": "", "plain": "x"}, {"term": "B", "plain": ""}, "bad"]}, {})["terms"] == []
+
+
+def test_glossary_accepts_common_top_level_array_variants():
+    from paperdesk.ai import glossary
+
+    item = {"term": "LLM", "plain": "一种处理语言的模型"}
+    assert glossary._clean([item], {})["terms"][0]["term"] == "LLM"
+    assert glossary._clean({"items": [item]}, {})["terms"][0]["term"] == "LLM"
+    assert glossary._clean({"concepts": [item]}, {})["terms"][0]["term"] == "LLM"

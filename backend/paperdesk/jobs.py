@@ -286,6 +286,26 @@ class JobManager:
             args.append(progress)
         with self.app.db.session() as conn:
             conn.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", (*args, job_id))
+            # 质量复核有一张独立的进度表。正常处理器会在开始/结束时同步它，
+            # 但进程被中断、取消或处理器异常时可能只来得及写 jobs，导致界面
+            # 永远显示“复核中”。任务表是事实来源，这里把所有异常终态统一
+            # 传播到质量复核表；只更新仍处于活动态的同一个 job，避免覆盖后续
+            # 已经完成的重试。
+            self._sync_quality_review(conn, job_id, status, error)
+
+    @staticmethod
+    def _sync_quality_review(conn, job_id: str, status: str, error: str | None = None) -> None:
+        if status not in TERMINAL:
+            return
+        job = conn.execute("SELECT type FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if job is None or job["type"] != "quality_review":
+            return
+        review_status = "completed" if status == "completed" else ("cancelled" if status == "cancelled" else "failed")
+        conn.execute(
+            "UPDATE paper_quality_reviews SET status=?, error=?, updated_at=? "
+            "WHERE job_id=? AND status IN ('pending','running')",
+            (review_status, error, utcnow(), job_id),
+        )
 
     # ---- 查询与控制 ----
     @staticmethod
@@ -329,8 +349,9 @@ class JobManager:
 
     def cancel(self, job_id: str) -> dict:
         cancel_ctx = None
+        sync_cancel = False
         with self.app.db.session() as conn:
-            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT status,type FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if row is None:
                 raise ApiError("not_found", "任务不存在", 404)
             if row["status"] == "pending":
@@ -338,6 +359,7 @@ class JobManager:
                     "UPDATE jobs SET status='cancelled', finished_at=?, message='已取消' WHERE id=? AND status='pending'",
                     (utcnow(), job_id),
                 )
+                sync_cancel = row["type"] == "quality_review"
             elif row["status"] == "running":
                 with self._lock:
                     ev = self._events.get(job_id)
@@ -350,13 +372,17 @@ class JobManager:
                     (utcnow(), job_id),
                 )
                 cancel_ctx = ctx
+                sync_cancel = row["type"] == "quality_review"
             elif row["status"] == "waiting_approval":
                 conn.execute(
                     "UPDATE jobs SET status='cancelled', finished_at=?, message='已取消' WHERE id=? AND status='waiting_approval'",
                     (utcnow(), job_id),
                 )
+                sync_cancel = row["type"] == "quality_review"
             else:
                 raise ApiError("conflict", "该任务当前状态无法取消", 409)
+            if sync_cancel:
+                self._sync_quality_review(conn, job_id, "cancelled", "已取消")
         if cancel_ctx is not None:
             msg = self._rollback(cancel_ctx, "已取消")
             with self.app.db.session() as conn:
@@ -396,8 +422,30 @@ class JobManager:
     def recover(self) -> None:
         """应用启动时调用：被中断的运行中任务标记失败，排队中的继续执行。"""
         with self.app.db.session() as conn:
+            interrupted_quality = [
+                r["id"] for r in conn.execute(
+                    "SELECT id FROM jobs WHERE status='running' AND type='quality_review'"
+                ).fetchall()
+            ]
             conn.execute(
                 "UPDATE jobs SET status='failed', error='应用被中断，可重试', finished_at=? WHERE status='running'",
+                (utcnow(),),
+            )
+            for job_id in interrupted_quality:
+                self._sync_quality_review(conn, job_id, "failed", "应用被中断，可重试")
+            # 兼容旧版本留下的孤立状态：历史上有些异常路径已经把 job
+            # 标成失败，但没有同步 paper_quality_reviews。启动时按任务表
+            # 再对账一次，避免这些复核永远卡在“进行中”。
+            conn.execute(
+                "UPDATE paper_quality_reviews SET status='failed', error=COALESCE(error, '关联复核任务已中断，可重试'), updated_at=? "
+                "WHERE status IN ('pending','running') AND job_id IN "
+                "(SELECT id FROM jobs WHERE type='quality_review' AND status IN ('failed','cancelled'))",
+                (utcnow(),),
+            )
+            conn.execute(
+                "UPDATE paper_quality_reviews SET status='failed', error=COALESCE(error, '关联复核任务已丢失，可重试'), updated_at=? "
+                "WHERE status IN ('pending','running') AND (job_id IS NULL OR NOT EXISTS "
+                "(SELECT 1 FROM jobs WHERE jobs.id=paper_quality_reviews.job_id))",
                 (utcnow(),),
             )
             conn.execute(

@@ -81,6 +81,7 @@ export function FiguresPanel() {
             <button type="button" className="pd-fig-head" aria-expanded={openId === f.id} onClick={() => setOpenId(openId === f.id ? null : f.id)}>
               {openId === f.id ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
               <span className="pd-fig-label">{f.label ?? (f.kind === 'table' ? '表格' : '图')}</span>
+              {f.panels && f.panels.length > 1 && <span className="pd-fig-panels">({f.panels.map((p) => p.label).join(') (')})</span>}
               <span className="pd-fig-cap">{truncate(f.caption.replace(/^(?:Fig(?:ure)?s?\.?|Table)\s*\d+\s*[|:.]?\s*/, '') || '没有图注', 48)}</span>
               <span className="pd-fig-page">p.{f.page}</span>
               {f.analysis_status === 'ready' && <Tag tone="outline">已读图</Tag>}

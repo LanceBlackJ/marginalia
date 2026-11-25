@@ -75,15 +75,18 @@ export class BackendManager extends EventEmitter {
     return join(this.opts.resourcesPath, 'backend', 'paperdesk-backend', 'paperdesk-backend.exe')
   }
 
-  private resolvePython(): string {
-    const fromEnv = process.env.PAPERDESK_PYTHON
-    if (fromEnv && existsSync(fromEnv)) return fromEnv
+  private resolvePython(): string | null {
     const candidates = [
       join(this.opts.appRoot, 'backend', '.venv', 'Scripts', 'python.exe'),
       join(this.opts.resourcesPath, 'backend', 'python', 'python.exe')
     ]
     for (const c of candidates) if (existsSync(c)) return c
-    return 'python'
+
+    // Prefer the project/bundled runtime. A stale global PAPERDESK_PYTHON can
+    // point at an unrelated Python that fails to start on Windows.
+    const fromEnv = process.env.PAPERDESK_PYTHON
+    if (fromEnv && existsSync(fromEnv)) return fromEnv
+    return null
   }
 
   private backendDir(): string {
@@ -102,7 +105,9 @@ export class BackendManager extends EventEmitter {
     }
     const cwd = this.backendDir()
     if (!existsSync(join(cwd, 'paperdesk', '__main__.py'))) return null
-    return { cmd: this.resolvePython(), args: ['-X', 'utf8', '-m', 'paperdesk', ...common], cwd }
+    const python = this.resolvePython()
+    if (!python) return null
+    return { cmd: python, args: ['-X', 'utf8', '-m', 'paperdesk', ...common], cwd }
   }
 
   private webRoot(): string {

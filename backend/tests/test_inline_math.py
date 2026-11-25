@@ -44,6 +44,64 @@ def test_normalize_common_font_and_model_noise_without_paper_specific_rules():
     assert im.normalize_math_text(r"\partial \beta all(i,b) \frac{N!}{K!(N-K)!''}") == r"\partial Ball(i,b) \frac{N!}{K!(N-K)!}"
 
 
+def test_extracts_raw_tex_without_swallowing_following_prose():
+    text = r"Norepinephrine activates \beta_{1} -receptors, which stimulate the enzyme adenylate cyclase, increasing cyclic adenosine monophosphate (cAMP) levels."
+    assert im.extract_tex_runs(text) == [{"src": r"\beta_{1}", "tex": r"\beta_{1}"}]
+
+
+def test_extracts_raw_tex_and_subscripts_next_to_cjk():
+    text = r"激活 \beta_{1} 受体，导致 i_{f} 通道开放，更多 \mathrm{Ca^{2 + }} 通道被激活。"
+    assert [r["src"] for r in im.math_runs_for_text(text)] == [r"\beta_{1}", "i_{f}", r"\mathrm{Ca^{2 + }}"]
+
+
+def test_clean_math_runs_removes_stale_short_words_but_keeps_real_subscripts():
+    text = "the agent takes an action a_{t} at time t"
+    runs = [
+        {"src": "a", "tex": "a"},
+        {"src": "a_{t}", "tex": "a_{t}"},
+        {"src": "at", "tex": "a_{t}"},
+        {"src": "t", "tex": "t"},
+    ]
+    assert im.clean_math_runs(text, runs) == [runs[1], runs[3]]
+    assert im.math_runs_need_refresh(text, runs)
+
+
+def test_clean_math_runs_keeps_a_repairable_tex_mapping_for_translation_protection():
+    runs = [{"src": r"\partial \beta all(i,b)", "tex": r"\partial \beta all(i,b)"}]
+    assert im.clean_math_runs(r"\partial \beta all(i,b)", runs) == runs
+    assert im.math_runs_need_refresh(r"\partial \beta all(i,b)", runs)
+
+
+def test_clean_math_runs_rejects_articles_in_the_decisive_error_sentence():
+    text = "We use a tuple (i, t) to denote a mistake in a trajectory, which means agent i is active at time t, and its action a_{t} is deemed a mistake."
+    runs = [
+        {"src": "a", "tex": "a"},
+        {"src": "i", "tex": "i"},
+        {"src": "t", "tex": "t"},
+        {"src": "at", "tex": "a_{t}"},
+        {"src": "a_{t}", "tex": "a_{t}"},
+    ]
+    clean = im.clean_math_runs(text, runs)
+    assert all(r["src"] not in {"a", "at"} for r in clean)
+    assert [r["src"] for r in clean].count("a_{t}") == 1
+
+
+def test_collapse_repeated_long_math_text_from_pdf_overprint():
+    src = "there exists a continuous map η : [0, 1] × [0, 1] → η : [0, 1] × [0, 1] → R3 such that"
+    runs = [{"src": "η : [0, 1] × [0, 1] →", "tex": r"\eta : [0, 1] \\times [0, 1] \\to"}]
+    text, clean = im.collapse_repeated_math_text(src, runs)
+    assert text == "there exists a continuous map η : [0, 1] × [0, 1] → R3 such that"
+    assert [r["src"] for r in clean] == [runs[0]["src"]]
+
+
+def test_collapse_does_not_remove_legitimate_short_or_separated_repetition():
+    src = "we compare x, x and f(x), f(x) in the same expression"
+    runs = [{"src": "f(x)", "tex": r"f(x)"}]
+    text, clean = im.collapse_repeated_math_text(src, runs)
+    assert text == src
+    assert [r["src"] for r in clean] == ["f(x)", "f(x)"]
+
+
 def test_restore_a_lost_bar_only_when_the_document_proves_that_variable_is_barred():
     assert im.normalize_math_text(r"\frac{d^2}{d}", {"d"}) == r"\frac{d^2}{\bar{d}}"
     assert im.normalize_math_text(r"\frac{x^2}{x}", {"d"}) == r"\frac{x^2}{x}"
@@ -133,6 +191,15 @@ def test_norm_bars_in_a_symbol_font_are_recognised():
     assert tex is not None and tex.replace(" ", "") == chr(92) + "Vertp(t)" + chr(92) + "Vert", tex
 
 
+def test_mathtime_blackboard_R_with_superscript_is_one_inline_formula():
+    spans = [
+        Span(10, BASE - BODY, 14, BASE + 2, BASE, "R", BODY, False, False, "MT2HRBT", True),
+        Span(16, BASE - 3.0 - 5.6, 20, BASE - 3.0 + 2, BASE - 3.0, "3", 5.6, False, False, "CMR7", True),
+    ]
+    tex = tex_of(spans)
+    assert tex.replace(" ", "") == r"\mathbb{R}^{3}"
+
+
 def test_prose_line_that_is_mostly_inline_math_stays_in_its_paragraph():
     """“points are defined as B ≜ {b(s_i) | …, N −” 数学符号占大半，但它是一句话里的行内公式：不能被切成独立公式块，
     否则换行后剩下的 “1}, for simplicity…” 会成为下一段的开头。"""
@@ -195,6 +262,33 @@ def test_fraction_with_an_unreadable_half_gives_up_instead_of_guessing():
     frac.frac = ([sp("h", 30, "CMMI7", size=5.6, base=BASE - 3.0)], [sp("中", 30, "CMMI7", size=5.6, base=BASE + 4.0)])
     spans = [sp("t", 10, "CMMI10", italic=True), sp("=", 16, "CMR10"), frac]
     assert tex_of(spans) is None
+
+
+def test_set_formula_recovers_subscripts_exported_on_a_neighboring_text_line():
+    """PDF 可能把 y 的下标 r 单独放到另一条文字行，不能因此让整条集合公式等待识别。"""
+    from paperdesk.parsing.pdf_parser import math_runs
+
+    base = [
+        sp("Y", 20, "CMSY10"), sp("=", 28, "CMR10"), sp(" {", 36, "CMSY10"),
+        sp("y", 44, "CMMIB10", italic=True),
+        sp("(0)", 49, "CMR7", size=5.6, base=BASE - 3.8),
+        sp(", . . . ,", 60, "CMMI10", italic=True),
+        sp(" y", 92, "CMMIB10", italic=True),
+        sp("(", 99, "CMR7", size=5.6, base=BASE - 3.8),
+        sp("M", 102, "CMMI7", size=5.6, base=BASE - 3.8, italic=True),
+        sp(")", 106, "CMR7", size=5.6, base=BASE - 3.8),
+        sp("}", 111, "CMSY10"),
+    ]
+    orphan = [
+        sp("r", 49, "CMMI7", size=5.6, base=BASE + 2.3, italic=True),
+        sp("r", 99, "CMMI7", size=5.6, base=BASE + 2.3, italic=True),
+    ]
+    block = _block_of(base)
+    block.text = "Y = {y(0)r, . . . , y(rM)}"
+    runs = math_runs(block, _times_page([*base, *orphan]))
+    assert len(runs) == 1
+    assert runs[0]["src"].replace(" ", "") == "Y={y(0)r,...,y(rM)}"
+    assert "y_{r}^{(0)}" in runs[0]["tex"] and "y_{r}^{(M)}" in runs[0]["tex"]
 
 
 def test_subscript_only_one_point_below_the_baseline_is_still_a_subscript():

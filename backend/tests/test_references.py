@@ -64,6 +64,53 @@ def test_author_year_style():
     assert es[1].authors[0] == "Okafor, N." and es[2].arxiv == "1903.01234"
 
 
+def test_full_name_references_keep_single_authors_and_same_box_continuations():
+    texts = [
+        "John Doe, Jane Roe. A paper about reliable systems. 2020.",
+        "Morgane Rivière, Shreya Pathak, Christopher A.",
+        "Choquette-Choo, Danila Sinopalnikov, and Lilly Mc-Nealus. Gemma 2: Improving open language models at a practical size. CoRR, 2024.",
+        "François Chollet. On the measure of intelligence. 2019.",
+    ]
+    ps = _ps(texts)
+    # 文字层把第二条的作者列表拆成两个完全重叠的视觉块；第二块很长，
+    # 也必须作为同一条参考文献续行，而不是被长度保护条件丢掉。
+    ps[2]["bbox"] = list(ps[1]["bbox"])
+    style, es = parse.split_entries(ps)
+    assert style == "author-year" and len(es) == 3
+    assert es[1].authors and es[1].title.startswith("Gemma 2") and es[1].year == 2024
+    assert es[2].authors == ["François Chollet"] and es[2].title == "On the measure of intelligence"
+
+
+def test_hyphenated_corporate_author_without_apa_year_is_split_and_parsed():
+    texts = [
+        "Hong, S., Zheng, X. (2023). Meta programming for multi-agent collaborative framework. ICLR.",
+        "Wu, T. (2023). Another paper. NeurIPS.",
+        "DeepSeek-AI. Deepseek-r1: Incentivizing reasoning capability in llms via reinforcement learning deepseek-ai. arXiv preprint arXiv:2501.12948, 2025.",
+    ]
+    style, es = parse.split_entries(_ps(texts))
+    assert style == "author-year" and len(es) == 3
+    deepseek = es[2]
+    assert deepseek.authors == ["DeepSeek-AI"]
+    assert deepseek.year == 2025 and deepseek.arxiv == "2501.12948"
+    assert deepseek.title.startswith("Deepseek-r1: Incentivizing reasoning capability")
+
+
+def test_surname_initials_reference_with_unparenthesized_year_uses_normal_parser():
+    text = (
+        "Yao, S., Zhao, J., Yu, D., Du, N., Shafran, I., Narasimhan, K., and Cao, Y. "
+        "React: Synergizing reasoning and acting in language models. ICLR, 2022."
+    )
+    style, entries = parse.split_entries(_ps([text, "Smith, J. A short paper title. Journal, 2021.", "Lee, K. Another paper title. Venue, 2020."]))
+    assert style == "author-year" and len(entries) == 3
+    entry = entries[0]
+    assert entry.authors == [
+        "Yao, S.", "Zhao, J.", "Yu, D.", "Du, N.", "Shafran, I.",
+        "Narasimhan, K.", "Cao, Y.",
+    ]
+    assert entry.title == "React: Synergizing reasoning and acting in language models"
+    assert entry.year == 2022
+
+
 # ---------------------------------------------------------------- 引用标记
 
 
@@ -85,7 +132,18 @@ def test_numeric_markers_ranges_and_negative_cases():
     m3 = {(m["kind"], m["text"]): m["refs"] for m in items[3]}
     assert m3[("sup", "7")] == [7] and m3[("bracket", "[2–4]")] == [2, 3, 4]
     assert ("bracket", "[9]") not in m3 and not any(m["text"] == "x[2]" for m in items[3])
-    assert all(m["start"] >= 0 and items[1] and True for m in items[1])
+
+
+def test_brackets_inside_recorded_inline_math_are_not_citations():
+    body = [{
+        "ord": 1,
+        "kind": "paragraph",
+        "text": "The map is eta : [0, 1] x [0, 1] -> R3, for all alpha ∈ [0, 1], see [1].",
+        "math": [{"src": "eta : [0, 1] x [0, 1] -> R3", "tex": r"\\eta"}, {"src": "for all alpha ∈", "tex": r"\\forall \\alpha \\in"}],
+    }]
+    entries = [{"index": 1, "raw": "[1] A. Paper 2024", "authors": ["A. Paper"], "year": 2024}]
+    items = cit.detect_all(body, entries, "numeric")
+    assert items and [(m["text"], m["refs"]) for m in items[0]["markers"]] == [("[1]", [1])]
 
 
 def test_marker_offsets_point_at_the_exact_text():

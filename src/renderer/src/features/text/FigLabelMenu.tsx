@@ -4,7 +4,7 @@ import { Menu } from '@/components/ui'
 import { useTextStore } from './textStore'
 import { useFigViewer, type FigTarget } from './figViewerStore'
 import { aiParseFigure, aiParseTable } from './figAi'
-import { labelKey } from './figRefs'
+import { labelKey, splitPanelKey } from './figRefs'
 
 /** 点图/表的标签（正文里的“Fig. 3”、图注开头的“图 3”）：选“查看”还是“让 AI 解析”。 */
 export function FigLabelMenu({ target, className, title, children }: { target: FigTarget; className?: string; title?: string; children: ReactNode }) {
@@ -29,7 +29,7 @@ export function FigLabelMenu({ target, className, title, children }: { target: F
               const t = [...useTextStore.getState().tablesByCaption.values()].find((x) => x.kind !== 'figure_data' && labelKey(x.label) === target.key)
               if (t) aiParseTable(t)
             } else {
-              const f = [...useTextStore.getState().figuresByCaption.values()].find((x) => x.kind === 'figure' && labelKey(x.label) === target.key)
+              const f = [...useTextStore.getState().figuresByCaption.values()].find((x) => x.kind === 'figure' && labelKey(x.label) === splitPanelKey(target.key).base)
               if (f) aiParseFigure(f)
             }
           }

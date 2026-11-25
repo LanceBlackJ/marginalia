@@ -23,6 +23,12 @@ describe('parseAuthors', () => {
     ])
   })
 
+  it('does not treat professional society grades as author names', () => {
+    expect(parseAuthors('Honghao Pan, Hang Wang, Farshad Arvin, Senior Member, IEEE, and Junyan Hu, Senior Member, IEEE')).toEqual([
+      'Honghao Pan', 'Hang Wang', 'Farshad Arvin', 'Junyan Hu'
+    ])
+  })
+
   it('keeps affiliation and contribution markers attached to each author', () => {
     expect(parseAuthorEntries('Shaokun Zhang * † 1 Ming Yin * 2 Jieyu Zhang 3 Jiale Liu 1 Chi Wang 6')).toEqual([
       { name: 'Shaokun Zhang', markers: ['*', '†', '1'] },
@@ -46,6 +52,21 @@ describe('parseAffiliations', () => {
     expect(parseAffiliations('1北京大学物理学院 2清华大学计算机系')).toEqual(['1北京大学物理学院', '2清华大学计算机系'])
   })
 
+  it('keeps a postal-code line break in one affiliation and leaves email for the email list', () => {
+    const { front } = splitFront([
+      it_(0, '首部信息', 'Honghao Pan, Hang Wang, Farshad Arvin, Junyan Hu'),
+      it_(1, '首部信息', 'The authors are with the Department of Computer Science, Durham University, DH1'),
+      it_(2, '首部信息', '3LE Durham, U.K. (e-mail: honghao.pan@durham.ac.uk; junyan.hu@durham.ac.uk).'),
+    ])
+    expect(front?.affiliations?.lines).toEqual([
+      'The authors are with the Department of Computer Science, Durham University, DH1 3LE Durham, U.K.',
+    ])
+    expect(front?.emails.map((email) => email.text)).toEqual([
+      'honghao.pan@durham.ac.uk',
+      'junyan.hu@durham.ac.uk',
+    ])
+  })
+
   it('removes contribution or correspondence prefixes before numbered institutions', () => {
     expect(parseAffiliations('Equal contribution 1Pennsylvania State University 2Duke University')).toEqual([
       '1Pennsylvania State University', '2Duke University'
@@ -53,6 +74,31 @@ describe('parseAffiliations', () => {
     expect(parseAffiliations('Correspondence: Yu Wu yu@example.org 1School of Computer Science')).toEqual([
       '1School of Computer Science'
     ])
+  })
+
+  it('separates an unnumbered research-team affiliation from brace-wrapped emails', () => {
+    const { front } = splitFront([
+      it_(0, '首部信息', 'Jason Wei Xuezhi Wang Dale Schuurmans Maarten Bosma'),
+      it_(1, '首部信息', 'Brian Ichter Fei Xia Ed H. Chi Quoc V. Le Denny Zhou'),
+      it_(2, '首部信息', 'Google Research, Brain Team {jasonwei, dennyzhou}@google.com'),
+    ])
+    expect(front?.authors?.names).toEqual([
+      'Jason Wei', 'Xuezhi Wang', 'Dale Schuurmans', 'Maarten Bosma',
+      'Brian Ichter', 'Fei Xia', 'Ed H. Chi', 'Quoc V. Le', 'Denny Zhou',
+    ])
+    expect(front?.affiliations?.lines).toEqual(['Google Research, Brain Team'])
+    expect(front?.emails.map((e) => e.text)).toEqual(['{jasonwei, dennyzhou}@google.com'])
+  })
+
+  it('separates authors from a numbered affiliation merged into the same PDF text block', () => {
+    const { front } = splitFront([
+      it_(0, '首部信息', 'Iman Mirzadeh1 Keivan Alizadeh1 Hooman Shahrokhi2∗ Oncel Tuzel1 Samy Bengio1 Mehrdad Farajtabar1† 1Apple 2Washington State University')
+    ])
+    expect(front?.authors?.names).toEqual([
+      'Iman Mirzadeh', 'Keivan Alizadeh', 'Hooman Shahrokhi',
+      'Oncel Tuzel', 'Samy Bengio', 'Mehrdad Farajtabar',
+    ])
+    expect(front?.affiliations?.lines).toEqual(['1Apple', '2Washington State University'])
   })
 })
 
@@ -96,6 +142,70 @@ describe('splitFront', () => {
     ])
     expect(front?.authors?.names).toEqual(['Shaokun Zhang', 'Ming Yin', 'Chi Wang', 'Huazheng Wang'])
     expect(front?.other.map((o) => o.text)).toHaveLength(1)
+  })
+
+  it('keeps keywords and journal metadata after the abstract, outside the author block', () => {
+    const { front, rest } = splitFront([
+      it_(0, '首部信息', 'Andrew Chaytor'),
+      it_(1, '首部信息', 'Keywords Cardiac output; heart rate; stroke volume'),
+      it_(2, '首部信息', 'Royal College of Anaesthetists CPD matrix:'),
+      it_(3, '首部信息', '1A01'),
+      it_(4, 'Abstract', 'Cardiac output is the volume of blood ejected per ventricle per minute.'),
+      it_(5, '正文', 'The cardiovascular system is a closed hydraulic network.')
+    ])
+    expect(front?.authors?.names).toEqual(['Andrew Chaytor'])
+    expect(front?.other).toEqual([])
+    expect(front?.postAbstract).toEqual([
+      { ord: 1, text: 'Keywords Cardiac output; heart rate; stroke volume' },
+      { ord: 2, text: 'Royal College of Anaesthetists CPD matrix:' },
+      { ord: 3, text: '1A01' }
+    ])
+    expect(rest.map((r) => r.ord)).toEqual([5])
+  })
+
+  it('repairs old cached parses that left keywords inside the abstract section', () => {
+    const { front, abstract, rest } = splitFront([
+      it_(0, '首部信息', 'Andrew Chaytor'),
+      it_(1, 'Abstract', 'Cardiac output is the volume of blood ejected per ventricle per minute.'),
+      it_(2, 'Abstract', 'Keywords Cardiac output; heart rate; stroke volume'),
+      it_(3, 'Abstract', 'Royal College of Anaesthetists CPD matrix:'),
+      it_(4, 'Abstract', '1A01'),
+      it_(5, 'Abstract', 'The cardiovascular system comprises a dual pumping mechanism.')
+    ])
+    expect(front?.postAbstract.map((m) => m.ord)).toEqual([2, 3, 4])
+    expect(abstract.map((a) => a.ord)).toEqual([1])
+    expect(rest.map((r) => r.ord)).toEqual([5])
+    expect(rest[0].section_title).toBe('正文')
+  })
+
+  it('keeps a long author biography footnote in the original reading flow', () => {
+    const biography = 'Andrew Chaytor PhD is a Lecturer at the School of Medicine and Health, Durham University, UK. Conflicts of interest: none declared.'
+    const { front, rest } = splitFront([
+      it_(0, '首部信息', 'Andrew Chaytor'),
+      it_(1, 'Abstract', 'Cardiac output is the volume of blood ejected per ventricle per minute.'),
+      it_(2, '正文', 'The cardiovascular system comprises a dual pumping mechanism.'),
+      it_(3, 'Cardiac output', 'Figure 1', 'caption'),
+      it_(4, '首部信息', biography, 'front'),
+      it_(5, 'Learning objectives', 'After reading this article, you should appreciate these mechanisms.', 'aside')
+    ])
+    expect(front?.affiliations).toBeNull()
+    expect(front?.other).toEqual([])
+    expect(rest.find((r) => r.ord === 4)?.section_title).toBeNull()
+  })
+
+  it('repairs old caches that stored numbered institutions as body text', () => {
+    const { front, abstract, rest } = splitFront([
+      it_(0, '正文', 'Shaokun Zhang, Ming Yin, Jieyu Zhang'),
+      it_(1, '正文', '1Google Research, Seattle, WA, USA. 2Massachusetts Institute of Technology, Cambridge, MA, USA. 3Google DeepMind, Mountain View, CA, USA.'),
+      it_(2, 'Abstract', 'We study a general problem and present a method for solving it.')
+    ])
+    expect(front?.affiliations?.lines).toEqual([
+      '1Google Research, Seattle, WA, USA.',
+      '2Massachusetts Institute of Technology, Cambridge, MA, USA.',
+      '3Google DeepMind, Mountain View, CA, USA.'
+    ])
+    expect(rest.map((r) => r.ord)).toEqual([0])
+    expect(abstract.map((r) => r.ord)).toEqual([2])
   })
 
   it('leaves everything in place when there is no front section', () => {

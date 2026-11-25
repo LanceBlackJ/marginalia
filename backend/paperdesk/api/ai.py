@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..ai import analysis, embeddings, fulltranslate, glossary
+from ..ai import analysis, embeddings, fulltranslate, glossary, quality_review
 from ..ai import settings as ai_settings
 from ..ai.providers import LLMError
 from ..ai.service import AIService, AskRequest
@@ -168,6 +168,33 @@ def start_full_translation(paper_id: str, ctx: AppContext = Depends(get_ctx)):
     with ctx.db.session() as conn:
         repo.get_row(conn, paper_id)
     return {"job_id": fulltranslate.enqueue(ctx, paper_id)}
+
+
+# ---- 解析后质量复核 ----
+@router.get("/papers/{paper_id}/quality-review")
+def quality_review_status(paper_id: str, ctx: AppContext = Depends(get_ctx)):
+    """LLM 对段落、参考文献、公式和译文的二次复核状态与问题统计。"""
+    from ..library import repo
+
+    with ctx.db.session() as conn:
+        repo.get_row(conn, paper_id)
+    return quality_review.status(ctx, paper_id)
+
+
+class QualityReviewBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    kinds: list[Literal["passages", "references", "equations", "translations"]] | None = None
+    force: bool = False
+
+
+@router.post("/papers/{paper_id}/quality-review")
+def start_quality_review(paper_id: str, body: QualityReviewBody | None = None, ctx: AppContext = Depends(get_ctx)):
+    """重新让 LLM/VLM 核对解析、引用、公式和翻译；正确结果不会被低置信度候选覆盖。"""
+    from ..library import repo
+
+    with ctx.db.session() as conn:
+        repo.get_row(conn, paper_id)
+    return {"job_id": quality_review.enqueue(ctx, paper_id, kinds=body.kinds if body else None, force=bool(body and body.force))}
 
 
 # ---- 语义索引 ----

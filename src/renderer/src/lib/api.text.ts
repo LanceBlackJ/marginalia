@@ -5,7 +5,7 @@ import type { BBox, ProcessingSummary } from './types'
 export interface TextItem {
   ord: number
   page: number
-  kind: 'paragraph' | 'front' | 'caption' | 'heading' | 'reference' | 'formula' | 'figure_text' | 'table'
+  kind: 'paragraph' | 'aside' | 'footnote' | 'front' | 'caption' | 'heading' | 'reference' | 'formula' | 'figure_text' | 'table'
   section_title: string | null
   /** 所属章节的 id，和目录项的 id 一致；同名小节靠它区分（旧后端没有时退回按标题） */
   section_id?: string | null
@@ -36,6 +36,9 @@ export interface TableTranslation {
 export interface PaperTranslation {
   total: number
   done: number
+  /** 模型返回为空或未通过公式/引用/格式校验的段落数；这些段落会保留原文并可继续重试。 */
+  failed?: number
+  failed_items?: Array<{ ord: number; kind: string; error: string; attempts: number }>
   complete: boolean
   models: string[]
   items: Array<{ ord: number; translation: string }>
@@ -58,6 +61,8 @@ export interface FigureRegion {
   kind: 'figure' | 'table'
   label: string | null
   caption_ord: number | null
+  /** 复合图里的子图裁剪框，例如 (a)/(b)/(c)。 */
+  panels?: Array<{ label: string; bbox: BBox }>
 }
 
 export interface EquationLatexItem {
@@ -73,7 +78,9 @@ export interface EquationLatexItem {
 export interface EquationsLatex {
   total: number
   done: number
+  review: number
   failed: number
+  pending: number
   complete: boolean
   items: EquationLatexItem[]
 }

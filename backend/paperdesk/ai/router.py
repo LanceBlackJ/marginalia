@@ -20,6 +20,7 @@ class TaskType(str, Enum):
     EXPERIMENT = "experiment"
     FREE_QA = "free_qa"
     ANALYSIS = "paper_analysis"
+    QUALITY = "quality_review"
     QUERY_PLAN = "query_plan"
     VISION = "vision"  # 带截图的识别任务（公式转写、框架图/图表/表格抽取）
 

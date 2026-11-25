@@ -75,6 +75,12 @@ export async function openExternal(url: string): Promise<void> {
   else if (/^mailto:/i.test(url)) window.location.href = url
 }
 
+/** 在操作系统默认 PDF 软件中打开本地论文；只有 Electron 桌面端能做到。 */
+export async function openPaperPdf(paperId: string): Promise<void> {
+  if (!hasBridge()) throw new Error('当前运行环境不能调用系统 PDF 软件')
+  return window.paperdesk!.openPaperPdf(paperId)
+}
+
 /** 打开内置的论文下载浏览器：可以在里面登录，点到的 PDF 会自动导入。Web 调试模式没有这个窗口，退回系统浏览器。 */
 export async function openPaperBrowser(url: string): Promise<void> {
   if (hasBridge()) return window.paperdesk!.openPaperBrowser(url)

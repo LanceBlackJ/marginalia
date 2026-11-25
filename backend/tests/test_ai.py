@@ -999,6 +999,13 @@ def test_citation_masking_round_trip_and_what_is_protected():
     assert cg.restore("见 ⟦9⟧ 和 ⟦1⟧", ["[1]"]) == "见 ⟦9⟧ 和 [1]"
 
 
+def test_citation_matching_does_not_swallow_adjacent_cjk_or_footnote_text():
+    from paperdesk.ai import citeguard as cg
+
+    assert [m.group(0) for m in cg.CITE_RE.finditer("结果来自Cobbe et al. (2021)。")] == ["Cobbe et al. (2021)"]
+    assert [m.group(0) for m in cg.CITE_RE.finditer("5Micheli & Fleuret (2021) finetuned a model.")] == ["Micheli & Fleuret (2021)"]
+
+
 def test_stream_restore_handles_placeholders_split_across_chunks():
     from paperdesk.ai import citeguard as cg
 

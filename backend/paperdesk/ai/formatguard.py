@@ -9,8 +9,8 @@ from __future__ import annotations
 import re
 
 
-_TAG = re.compile(r"(?:⟪|《|<)/?PD(?:B|I)\d+(?:⟫|》|>)")
-_CANON_TAG = re.compile(r"(?:⟪|《|<)(/?)PD([BI])(\d+)(?:⟫|》|>)")
+_TAG = re.compile(r"(?:⟪|《|<|⟦)/?PD(?:B|I)\d+(?:⟫|》|>|⟧)")
+_CANON_TAG = re.compile(r"(?:⟪|《|<|⟦)(/?)PD([BI])(\d+)(?:⟫|》|>|⟧)")
 LINE_TAG = "⟪PDNL⟫"
 
 

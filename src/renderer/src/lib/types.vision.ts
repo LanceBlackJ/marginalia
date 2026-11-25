@@ -112,6 +112,8 @@ export interface FigureGroup {
   label: string | null
   caption_ord: number | null
   caption: string
+  /** 复合图的子图位置；编号来自图内 (a)/(b)/(c) 标记。 */
+  panels?: Array<{ label: string; bbox: BBox }>
   analysis_status: AnalysisStatus
   analysis_kind: FigureKind | null
   job_id: string | null

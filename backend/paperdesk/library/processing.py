@@ -14,10 +14,11 @@ from __future__ import annotations
 from ..ai import embeddings, glossary
 from ..ai import settings as ai_settings
 from ..context import AppContext
-from ..util import ApiError
+from ..parsing import datablocks
+from ..util import ApiError, loads
 
-STEP_ORDER = ("analysis", "formulas", "tables", "index", "glossary")
-STEP_NAME = {"analysis": "整体分析", "formulas": "公式", "tables": "表格", "index": "语义索引", "glossary": "术语表"}
+STEP_ORDER = ("analysis", "quality", "formulas", "tables", "index", "glossary")
+STEP_NAME = {"analysis": "整体分析", "quality": "LLM质量复核", "formulas": "公式", "tables": "表格", "index": "语义索引", "glossary": "术语表"}
 
 
 def _placeholders(ids: list[str]) -> str:
@@ -26,8 +27,8 @@ def _placeholders(ids: list[str]) -> str:
 
 def facts_for(app: AppContext, ids: list[str]) -> dict[str, dict]:
     """一次查完这些论文要用的全部计数（每类一条 SQL，不是每篇论文各查一遍）：后台任务、公式、表格、语义索引。"""
-    facts = {i: {"jobs": set(), "eq_total": 0, "eq_ok": 0, "eq_bad": 0, "tb_ready": 0, "tb_failed": 0, "tb_running": 0, "ix_total": 0, "ix_done": 0,
-                 "gl_total": 0, "gl_done": 0, "gl_failed": False}
+    facts = {i: {"jobs": set(), "eq_total": 0, "eq_ok": 0, "eq_review": 0, "eq_bad": 0, "tb_ready": 0, "tb_failed": 0, "tb_running": 0, "ix_total": 0, "ix_done": 0,
+                 "gl_total": 0, "gl_done": 0, "gl_failed": False, "q_checked": 0, "q_review": 0, "q_status": "none"}
              for i in ids}
     if not ids:
         return facts
@@ -37,12 +38,35 @@ def facts_for(app: AppContext, ids: list[str]) -> dict[str, dict]:
     with app.db.session() as conn:
         for r in conn.execute(f"SELECT DISTINCT paper_id, type FROM jobs WHERE paper_id IN ({ph}) AND status IN ('pending','running')", ids):
             facts[r["paper_id"]]["jobs"].add(r["type"])
-        for r in conn.execute(f"SELECT paper_id, COUNT(*) AS n FROM equations WHERE paper_id IN ({ph}) GROUP BY paper_id", ids):
-            facts[r["paper_id"]]["eq_total"] = r["n"]
-        for r in conn.execute(
-            f"SELECT paper_id, SUM(CASE WHEN status = 'ok' AND latex IS NOT NULL THEN 1 ELSE 0 END) AS ok, "
-            f"SUM(CASE WHEN status = 'ok' AND latex IS NOT NULL THEN 0 ELSE 1 END) AS bad FROM equation_latex WHERE paper_id IN ({ph}) GROUP BY paper_id", ids):
-            facts[r["paper_id"]]["eq_ok"], facts[r["paper_id"]]["eq_bad"] = r["ok"] or 0, r["bad"] or 0
+        # 公式总数必须和阅读器/公式任务使用同一套过滤：旧库里可能残留图表刻度、
+        # 图例和序号等“假公式”。如果这里仍直接 COUNT(equations)，处理页就会把
+        # 已被过滤掉的 11 个项目重新算回总数，继续显示错误的 52/63。
+        eq_rows = conn.execute(
+            f"SELECT e.paper_id, e.id, e.page, e.text, e.x0, e.y0, e.x1, e.y1, "
+            f"l.status AS latex_status, l.latex FROM equations e "
+            f"LEFT JOIN equation_latex l ON l.equation_id = e.id "
+            f"WHERE e.paper_id IN ({ph})", ids
+        ).fetchall()
+        fig_rows = conn.execute(
+            f"SELECT paper_id, page, x0, y0, x1, y1, kind FROM figures WHERE paper_id IN ({ph})", ids
+        ).fetchall()
+        zones: dict[tuple[str, int], list[tuple[float, float, float, float]]] = {}
+        for f in fig_rows:
+            if f["kind"] in ("figure", "table"):
+                zones.setdefault((f["paper_id"], f["page"]), []).append((f["x0"], f["y0"], f["x1"], f["y1"]))
+        for r in eq_rows:
+            box = (r["x0"], r["y0"], r["x1"], r["y1"])
+            inside = any(datablocks._center_in(box, z) for z in zones.get((r["paper_id"], r["page"]), []))
+            if datablocks.obvious_non_formula(r["text"]) or inside:
+                continue
+            f = facts[r["paper_id"]]
+            f["eq_total"] += 1
+            if r["latex_status"] == "ok" and r["latex"]:
+                f["eq_ok"] += 1
+            elif r["latex_status"] == "review" and r["latex"]:
+                f["eq_review"] += 1
+            elif r["latex_status"] == "failed":
+                f["eq_bad"] += 1
         for r in conn.execute(f"SELECT paper_id, status, COUNT(*) AS n FROM table_analysis WHERE paper_id IN ({ph}) GROUP BY paper_id, status", ids):
             f = facts[r["paper_id"]]
             if r["status"] == "ready":
@@ -60,6 +84,18 @@ def facts_for(app: AppContext, ids: list[str]) -> dict[str, dict]:
             facts[r["paper_id"]]["gl_total"] = 1 if r["n"] >= glossary.MIN_PARAS else 0  # 正文够多才做术语表
         for r in conn.execute(f"SELECT paper_id FROM paper_glossary WHERE paper_id IN ({ph})", ids):
             facts[r["paper_id"]]["gl_done"] = 1
+        for r in conn.execute(f"SELECT paper_id,status,summary_json FROM paper_quality_reviews WHERE paper_id IN ({ph})", ids):
+            status = r["status"]
+            # 旧版本把 bad json/no json 记成 completed，导致阅读页永远不再重试。
+            # 只要摘要明确包含批次错误，就按失败处理，让下一次打开重新排队。
+            summary = loads(r["summary_json"], {}) if r["summary_json"] else {}
+            if status == "completed" and isinstance(summary, dict) and any(isinstance(v, dict) and v.get("error") for v in summary.values()):
+                status = "failed"
+            facts[r["paper_id"]]["q_status"] = status
+        for r in conn.execute(f"SELECT paper_id,status,COUNT(*) n FROM quality_review_items WHERE paper_id IN ({ph}) GROUP BY paper_id,status", ids):
+            facts[r["paper_id"]]["q_checked"] += r["n"]
+            if r["status"] == "review":
+                facts[r["paper_id"]]["q_review"] += r["n"]
         for r in conn.execute(f"SELECT paper_id, status FROM jobs WHERE type = ? AND paper_id IN ({ph}) ORDER BY created_at", [glossary.JOB_TYPE, *ids]):
             facts[r["paper_id"]]["gl_failed"] = r["status"] == "failed"
         if model:
@@ -83,16 +119,20 @@ def _step(state: str, done: int = 0, total: int = 0, reason: str = "", attention
 
 
 def _formulas(f: dict, cfg: dict) -> dict:
-    total, ok, bad = f["eq_total"], f["eq_ok"], f["eq_bad"]
+    total, ok, review, bad = f["eq_total"], f["eq_ok"], f.get("eq_review", 0), f["eq_bad"]
     if total == 0:
         return _step("done")
     if "equations_latex" in f["jobs"]:
-        return _step("running", ok, total)
-    if ok + bad >= total:
-        return _step("failed", ok, total, f"{bad} 个公式没能识别，仍显示为截图", True) if bad else _step("done", ok, total)
+        return _step("running", ok + review, total)
+    if ok + review + bad >= total:
+        if bad:
+            return _step("failed", ok + review, total, f"{bad} 个公式没能识别，仍显示为截图", True)
+        if review:
+            return _step("done", ok, total, f"有 {review} 个公式需要对照原图复核", True)
+        return _step("done", ok, total)
     if not _vision_ready(cfg):
-        return _step("skipped", ok, total, "未配置视觉模型，公式仍是截图", True)
-    return _step("pending", ok, total)
+        return _step("skipped", ok + review, total, "未配置视觉模型，公式仍是截图", True)
+    return _step("pending", ok + review, total)
 
 
 def _tables(app: AppContext, paper_id: str, f: dict, cfg: dict, detailed: bool) -> dict:
@@ -127,6 +167,22 @@ def _analysis(status: str, cfg: dict, jobs: set) -> dict:
     if not cfg.get("auto_analyze"):
         return _step("skipped", reason="没有开启自动分析，可在概览里手动生成")
     return _step("pending")
+
+
+def _quality(f: dict, cfg: dict) -> dict:
+    if not cfg.get("configured"):
+        return _step("skipped", reason="未配置 API Key 或模型，没有进行 LLM 二次复核", attention=True)
+    if not cfg.get("auto_analyze"):
+        return _step("skipped", reason="未开启自动分析，可在论文处理页手动启动 LLM 二次复核")
+    if "quality_review" in f["jobs"] or f["q_status"] == "running":
+        return _step("running", f["q_checked"], max(f["q_checked"], 1))
+    if f["q_status"] == "failed":
+        return _step("failed", f["q_checked"], f["q_checked"], "LLM 二次复核失败，可重试", True)
+    if f["q_status"] == "none":
+        return _step("pending")
+    if f["q_review"]:
+        return _step("done", f["q_checked"] - f["q_review"], f["q_checked"], f"有 {f['q_review']} 项无法高置信度自动修正，请对照原文", True)
+    return _step("done", f["q_checked"], f["q_checked"])
 
 
 def _index(f: dict, cfg: dict) -> dict:
@@ -181,6 +237,7 @@ def _label(overall: str, steps: dict[str, dict]) -> str:
 def _build(app: AppContext, paper_id: str, f: dict, cfg: dict, analysis_status: str, detailed: bool) -> dict:
     steps = {
         "analysis": _analysis(analysis_status, cfg, f["jobs"]),
+        "quality": _quality(f, cfg),
         "formulas": _formulas(f, cfg),
         "tables": _tables(app, paper_id, f, cfg, detailed),
         "index": _index(f, cfg),
@@ -248,9 +305,9 @@ def start_auto(app: AppContext, paper_id: str, fresh: bool = False, layout: bool
                 started["layout"] = None
             if started["layout"]:
                 return started
-        from ..vision import formula_batch, inline_math_ai, table_batch
+        from ..vision import formula_batch, inline_math_ai
 
-        for name, fn in (("formulas", lambda: formula_batch.enqueue(app, paper_id)), ("tables", lambda: table_batch.start(app, paper_id)),
+        for name, fn in (("formulas", lambda: formula_batch.enqueue(app, paper_id)),
                          ("inline_math", lambda: inline_math_ai.enqueue(app, paper_id))):
             try:
                 started[name] = fn()
@@ -264,7 +321,25 @@ def start_auto(app: AppContext, paper_id: str, fresh: bool = False, layout: bool
             started["inline_math"] = inline_math_ai.enqueue(app, paper_id)
         except ApiError:
             started["inline_math"] = None
+    # 表格先尝试 MinerU/文字层的确定性结果，即使没有视觉模型也能完成；只有
+    # 确实需要重新拍图转录时，table_batch.start() 才会抛出“未配置视觉模型”。
+    # 不能把这一步放在 _vision_ready 分支里，否则已有结构的表会永远停在 none。
+    try:
+        from ..vision import table_batch
+
+        started["tables"] = table_batch.start(app, paper_id)
+    except ApiError:
+        started["tables"] = None
     if cfg.get("configured"):
+        # 质量复核任务内部会等待重新解析、公式识别和翻译等依赖完成；因此导入后
+        # 就可以排队，不必等用户打开论文，也不会复核到最终结构之前的旧结果。
+        if cfg.get("auto_analyze"):
+            from ..ai import quality_review
+
+            try:
+                started["quality_review"] = quality_review.enqueue(app, paper_id)
+            except ApiError:
+                started["quality_review"] = None
         try:
             started["index"] = embeddings.enqueue_embedding(app, paper_id)
         except ApiError:

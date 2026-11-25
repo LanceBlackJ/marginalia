@@ -1,7 +1,7 @@
 /** 文字阅读器的纯函数：把解析出的段落整理成“连续的章节与段落”结构，并提供定位、高亮与导出。 */
 import type { TextItem } from '@/lib/api.text'
 import type { BBox, OutlineItem } from '@/lib/types'
-import { splitFront, type FrontInfo } from './frontMatter'
+import { isAbstractSection, isFrontSection, splitFront, type FrontInfo } from './frontMatter'
 import { joinParts } from './textClean'
 import { isSafeInlineTex, normalizeInlineText, normalizeInlineTex } from './inlineMath'
 
@@ -62,11 +62,62 @@ function crossesPageOrColumn(prev: TextItem, next: TextItem): boolean {
  */
 const DANGLING_END = /\b(?:in|of|the|a|an|and|or|to|for|with|on|by|as|at|from|that|which|is|are|be|its|their|this|these|than|into|between)\s*$/i
 
+// PDF 文字层经常把行内公式的上标单独落成一个极短文本块，例如
+// “1 2 3 T”或“(o)”。这些块不是正文，真正的公式/句子会在相邻公式块或
+// where 开头的说明里出现。阅读器不应把它们再打印一遍。
+const ORPHAN_MATH_FRAGMENT = /^(?:\(\s*[A-Za-z]\s*\)|\d(?:\s+\d){1,3}\s*T?)$/
+
+function repairOrphanMathItems(items: TextItem[]): TextItem[] {
+  const out = items.map((it) => ({ ...it, math: it.math ? it.math.map((m) => ({ ...m })) : it.math }))
+  for (let i = 0; i < out.length; i++) {
+    const cur = out[i]
+    const token = cur.text.trim()
+    if (cur.kind !== 'paragraph' || !ORPHAN_MATH_FRAGMENT.test(token)) continue
+    const prev = out[i - 1]
+    const next = out[i + 1]
+    // “1 2 3 T”通常是 p_k=[p_k^1 p_k^2 p_k^3]^T 的上下标，
+    // 只在下一个块确实是 where + 三个相同变量时恢复，避免误改普通编号。
+    const vector = token.match(/^(\d)\s+(\d)\s+(\d)\s+T$/)
+    if (vector && next?.kind === 'paragraph' && /^(?:\s*)where\b/i.test(next.text) && prev?.kind === 'formula') {
+      const m = next.text.match(/^(\s*where\s+)([A-Za-z])\s*k?\s*=\s*\[\s*\2\s*k?\s+\2\s*k?\s+\2\s*k?\s*\]\s*,/i)
+      if (m) {
+        const v = m[2]
+        const replacement = `${m[1]}${v}_k = [${v}_k^${vector[1]} ${v}_k^${vector[2]} ${v}_k^${vector[3]}]^T,`
+        next.text = replacement + next.text.slice(m[0].length)
+        // PDF 文字层把上下标单独排成了前一个块，原有 math_json 因而只
+        // 能覆盖后半个向量。把恢复出的完整向量登记为行内公式；同时保留
+        // 一份“翻译模型常见的无上下标写法”别名，使已有译文也能用同一
+        // 公式渲染路径，而不是把 pk、^1 直接打印出来。
+        const tex = `${v}_{k} = [${v}_{k}^{${vector[1]}} ${v}_{k}^{${vector[2]}} ${v}_{k}^{${vector[3]}}]^{T}`
+        const math = next.math ?? []
+        const add = (src: string): void => {
+          if (!math.some((r) => r.src === src)) math.push({ src, tex })
+        }
+        add(replacement.slice(0, -1))
+        add(`${v}k = [${v}k ${v}k ${v}k]`)
+        next.math = math
+      }
+    }
+  }
+  return out
+}
+
+function isOrphanMathItem(items: TextItem[], index: number): boolean {
+  const it = items[index]
+  if (it.kind !== 'paragraph' || !ORPHAN_MATH_FRAGMENT.test(it.text.trim())) return false
+  const prev = items[index - 1]
+  const next = items[index + 1]
+  return prev?.kind === 'formula' || next?.kind === 'formula'
+}
+
 export function continuesAcrossPage(prev: TextItem, next: TextItem): boolean {
   if (prev.kind !== 'paragraph' || next.kind !== 'paragraph') return false
   if (next.page < prev.page) return false
   if (next.page === prev.page && prev.text.trim().length < 80) return false
   if (SENTENCE_END.test(prev.text)) return false
+  // 同一页/同一栏也可能被 PDF 的字体或上下标对象拆成两个正文块。
+  // 只要前段是未完句、足够长，后段以小写、左括号或数字开头，就接回同一段。
+  if (prev.text.trim().length >= 40 && /^\s*[\p{Ll}(\d]/u.test(next.text)) return true
   if (/^\s*\p{Ll}/u.test(next.text)) return true
   // 上一段停在介词、冠词、连词上（“…Interaction scenarios in”）：句子肯定没写完，下一段哪怕以大写缩写（MAS、LLM）开头也是它的后半句
   if (prev.text.trim().length >= 40 && DANGLING_END.test(prev.text) && /^\s*[\p{Lu}\d]/u.test(next.text)) return true
@@ -75,7 +126,8 @@ export function continuesAcrossPage(prev: TextItem, next: TextItem): boolean {
 
 export function buildDoc(items: TextItem[], outline: OutlineItem[], opts: { showNoise: boolean; raw?: boolean }): TextDoc {
   const levels = headingLevels(outline)
-  const split = opts.raw ? { front: null, abstract: [] as TextItem[], rest: items } : splitFront(items)
+  const repairedItems = repairOrphanMathItems(items)
+  const split = opts.raw ? { front: null, abstract: [] as TextItem[], rest: repairedItems } : splitFront(repairedItems)
   const blocks: Block[] = []
   const references: TextItem[] = []
   let hidden = 0
@@ -90,11 +142,37 @@ export function buildDoc(items: TextItem[], outline: OutlineItem[], opts: { show
     for (const k of [secKey(o.id), o.title]) if (k && !outlineIdx.has(k)) outlineIdx.set(k, i)
   })
   const hasText = new Set(items.map(keyOf).filter((t): t is string => !!t))
-  const outlineKey = (o: OutlineItem): string => secKey(o.id) ?? o.title
+  const outlineHasText = (o: OutlineItem): boolean => hasText.has(secKey(o.id) ?? '') || hasText.has(o.title)
   let lastIdx: number | null = null
-  // 序号就是阅读顺序：解析时图、表已经挪到首次提到它的段落后面（页码因此不一定单调），不能再按页码重排
-  const sorted = [...split.rest].sort((a, b) => a.ord - b.ord)
-  for (const it of sorted) {
+  // 正常模式不能只按 passage.ord 排序。解析器为了给图表建立独立实体，
+  // 可能先写入后续页面的浮动题注，再写入首页之后的正文；这会把“2. Related
+  // Work”挪到“1. Introduction”前面。章节键是跨章节时比数据库写入序号
+  // 更可靠的阅读顺序锚点；同一章节内必须继续保留解析器顺序，因为它已经
+  // 记录了图注、脚注被挪到引用位置后的阅读顺序。原始提取模式仍保留 ord
+  // 顺序，方便排查 PDF 文字层本身的问题。
+  const sectionOrder = new Map<string, number>()
+  outline.forEach((o, index) => {
+    // 新旧数据格式都要支持：新数据带 section_id，旧数据只有 section_title。
+    // 同时登记两种键，避免旧文章退回 ord 顺序。
+    for (const key of [secKey(o.id), o.title]) {
+      if (key && !sectionOrder.has(key)) sectionOrder.set(key, index)
+    }
+  })
+  const sorted = [...split.rest].sort((a, b) => {
+    if (opts.raw) return a.ord - b.ord
+    const ar = sectionOrder.get(keyOf(a) ?? '')
+    const br = sectionOrder.get(keyOf(b) ?? '')
+    // 只有两个项目都能映射到目录且确实跨章节时才改变顺序；否则保留
+    // parser ord，避免把同一章节的双栏文本、浮动题注或脚注按 bbox 重排。
+    if (ar !== undefined && br !== undefined && ar !== br) return ar - br
+    return a.ord - b.ord
+  })
+  for (let index = 0; index < sorted.length; index++) {
+    const it = sorted[index]
+    if (!opts.raw && isOrphanMathItem(sorted, index)) {
+      hidden += 1
+      continue
+    }
     if (it.kind === 'reference') {
       references.push(it)
       continue
@@ -105,13 +183,19 @@ export function buildDoc(items: TextItem[], outline: OutlineItem[], opts: { show
       continue
     }
     // 挪过位置的图/表注不标页码，也不改变“当前页”（否则正文里会冒出一个回头的页码）
-    const floating = it.kind === 'caption' || it.kind === 'figure_text'
+    const floating = it.kind === 'caption' || it.kind === 'figure_text' || it.kind === 'footnote'
     let pageStart = !floating && it.page !== lastPage
     if (!floating) lastPage = it.page
     const curKey = keyOf(it)
-    if (it.section_title && curKey && curKey !== lastSection) {
+    // 首页的图/表题注有时仍带着解析器生成的“首部信息”章节键。它们
+    // 属于正文中的浮动对象，不能因为这个旧章节键又补出一个“首部信息”
+    // 标题，否则阅读器会看起来像把图片放进了首部信息下面。
+    if (it.section_title && curKey && curKey !== lastSection && !(floating && isFrontSection(it.section_title))) {
       lastSection = curKey
-      if (it.section_title !== IMPLICIT_BODY) {
+      // Abstract 在阅读器中由专门的摘要区域渲染；首页摘要旁的图/表题注
+      // 仍属于摘要后的浮动对象，但不能再为它额外生成一个英文“Abstract”
+      // 章节标题，否则页面会变成“Abstract → 大图”，摘要正文被挤到别处。
+      if (it.section_title !== IMPLICIT_BODY && !(isAbstractSection(it.section_title) && !opts.raw)) {
         // 补上夹在上一个标题和这个标题之间、自己下面没有任何正文的标题（“2 Background”下面直接就是“2.1 …”）：
         // 标题只在遇到某一节的第一段正文时才会出现，这类父标题不补的话，右边的“本文结构”就会比左边的目录少。
         const k = outlineIdx.get(curKey)
@@ -119,7 +203,7 @@ export function buildDoc(items: TextItem[], outline: OutlineItem[], opts: { show
         if (k !== undefined && k > from) {
           for (let j = from; j < k; j++) {
             const o = outline[j]
-            if (!hasText.has(outlineKey(o)) && o.title !== IMPLICIT_BODY) {
+            if (!outlineHasText(o) && o.title !== IMPLICIT_BODY && !isFrontSection(o.title)) {
               blocks.push({ type: 'heading', key: `o${o.id}`, title: o.title, level: levels.get(o.title) ?? 2, page: o.page, secKey: secKey(o.id) })
             }
           }
@@ -135,7 +219,7 @@ export function buildDoc(items: TextItem[], outline: OutlineItem[], opts: { show
     if (it.kind === 'paragraph') {
       for (let k = blocks.length - 1; k >= 0; k--) {
         const b = blocks[k]
-        if (b.type === 'passage' && (b.parts[b.parts.length - 1].kind === 'caption' || b.parts[b.parts.length - 1].kind === 'figure_text')) {
+        if (b.type === 'passage' && (b.parts[b.parts.length - 1].kind === 'caption' || b.parts[b.parts.length - 1].kind === 'figure_text' || b.parts[b.parts.length - 1].kind === 'aside' || b.parts[b.parts.length - 1].kind === 'footnote')) {
           crossedFloating = true
           continue
         }
@@ -330,15 +414,19 @@ export interface TaggedFormat {
 /** 翻译后由后端保留的样式边界：去掉不可见标记，同时把译文位置转换成 CSS 范围。 */
 // 新版使用 ⟪…⟫；旧缓存和部分模型会把同一组标记输出成 《…》、<…>。
 // 显示层统一兼容，避免已有正确译文因为内部标记变体直接露给读者。
-const FORMAT_TAG = /(?:⟪|《|<)(\/?)PD([BI])(\d+)(?:⟫|》|>)/g
+const FORMAT_TAG = /(?:⟪|《|<|⟦)(\/?)PD([BI])(\d+)(?:⟫|》|>|⟧)/g
+const LINE_TAG = /(?:⟪|《|<|⟦)PDNL(?:⟫|》|>|⟧)/g
 export function stripTaggedFormat(text: string): TaggedFormat {
   const bold: Array<[number, number]> = []
   const italic: Array<[number, number]> = []
   const stack: Array<{ name: string; kind: 'B' | 'I'; start: number }> = []
+  // PDNL 是翻译保护链路使用的硬换行标记，不是正文字符。
+  // 先还原成真正换行，再解析样式边界；否则旧缓存会把它显示成一串尖括号。
+  const normalized = String(text || '').replace(LINE_TAG, '\n')
   let plain = ''
   let cursor = 0
-  for (const m of text.matchAll(FORMAT_TAG)) {
-    plain += text.slice(cursor, m.index ?? cursor)
+  for (const m of normalized.matchAll(FORMAT_TAG)) {
+    plain += normalized.slice(cursor, m.index ?? cursor)
     const kind = m[2] as 'B' | 'I'
     const name = `${kind}${m[3]}`
     if (m[1]) {
@@ -354,7 +442,7 @@ export function stripTaggedFormat(text: string): TaggedFormat {
     }
     cursor = (m.index ?? cursor) + m[0].length
   }
-  plain += text.slice(cursor)
+  plain += normalized.slice(cursor)
   return { text: plain, bold, italic }
 }
 
@@ -393,6 +481,18 @@ function applyFlag(segs: Seg[], ranges: Array<[number, number]>, key: 'bold' | '
 }
 
 /** 行内公式：把解析时还原的 {src, tex} 按顺序定位到显示文字里。很短的片段（单个变量）要求前后不是字母数字，避免命中词中间的字母；找不到的跳过。 */
+function likelyArticle(text: string, start: number, end: number): boolean {
+  if (text.slice(start, end).trim() !== 'a') return false
+  const left = text.slice(0, start).match(/([A-Za-z]{2,})\s*$/)?.[1]?.toLowerCase() ?? ''
+  const right = text.slice(end).match(/^\s*([A-Za-z]{2,}|[\u3400-\u9fff])/)?.[1] ?? ''
+  // ``where a``、``let a``、``agent a`` 等是定义变量的语境；``a function``
+  // 则是正文，不能把冠词渲染成独立公式。
+  if (new Set(['where', 'let', 'variable', 'parameter', 'constant', 'coefficient', 'action', 'agent']).has(left)) return false
+  const nextWord = right.toLowerCase()
+  if (new Set(['is', 'are', 'was', 'be', 'as', 'to', 'denote', 'denotes', 'represents', 'representing']).has(nextWord)) return false
+  return right.length > 0
+}
+
 export function mathRanges(text: string, runs: Array<{ src: string; tex: string }> | undefined): Array<[number, number, string]> {
   const candidates: Array<[number, number, string]> = []
   // 公式可以紧贴中文（“节点级d\\cdot s公式”）。边界只需要防止嵌进
@@ -419,6 +519,10 @@ export function mathRanges(text: string, runs: Array<{ src: string; tex: string 
         from = i + 1
         continue
       }
+      if (src === 'a' && likelyArticle(text, i, end)) {
+        from = i + 1
+        continue
+      }
       candidates.push([i, end, tex])
       from = i + 1
     }
@@ -429,6 +533,86 @@ export function mathRanges(text: string, runs: Array<{ src: string; tex: string 
   for (const candidate of candidates.sort((a, b) => a[0] - b[0] || (b[1] - b[0]) - (a[1] - a[0]))) {
     if (out.some(([a, b]) => candidate[0] < b && candidate[1] > a)) continue
     out.push(candidate)
+  }
+  out.sort((a, b) => a[0] - b[0])
+  return out
+}
+
+/**
+ * 翻译后的文字不一定保留原文公式周围的空格：例如 PDF 文字层是
+ * ``Y = {y(0)r , . . . , y(rM)}``，翻译模型常会输出
+ * ``Y = {y(0)r,..., y(rM)}``。直接用原片段查找会漏掉整条公式，随后
+ * 公式就会以普通文字显示。这里只忽略空白做二次定位，仍然使用原文
+ * 已确认的 math_json，不凭普通中文/英文内容猜公式。
+ */
+function compactWithPositions(value: string): { compact: string; positions: Array<[number, number]> } {
+  const chars: string[] = []
+  const positions: Array<[number, number]> = []
+  let offset = 0
+  for (const ch of value) {
+    const start = offset
+    offset += ch.length
+    if (/\s/u.test(ch)) continue
+    chars.push(ch)
+    positions.push([start, offset])
+  }
+  return { compact: chars.join(''), positions }
+}
+
+function compactMathKey(value: string): string {
+  return compactWithPositions(normalizeInlineText(value)).compact
+}
+
+function whitespaceInsensitiveSpan(text: string, source: string, from: number): [number, number] | null {
+  const needle = compactMathKey(source)
+  if (!needle) return null
+  const hay = compactWithPositions(normalizeInlineText(text))
+  let at = hay.compact.indexOf(needle)
+  while (at >= 0) {
+    const endAt = at + needle.length
+    const start = hay.positions[at]?.[0]
+    const end = hay.positions[endAt - 1]?.[1]
+    if (start !== undefined && end !== undefined && start >= from) return [start, end]
+    at = hay.compact.indexOf(needle, at + 1)
+  }
+  return null
+}
+
+/** 用原文公式片段在译文中做空白无关的安全定位，见 mathRanges 的说明。 */
+export function translatedMathRanges(
+  sourceText: string,
+  targetText: string,
+  runs: Array<{ src: string; tex: string | null }> | undefined,
+): Array<[number, number, string]> {
+  const direct = mathRanges(targetText, runs as Array<{ src: string; tex: string }> | undefined)
+  const out = [...direct]
+  let from = 0
+  for (const r of runs ?? []) {
+    const src = normalizeInlineText(r.src ?? '')
+    const tex = normalizeInlineTex(r.tex ?? '')
+    if (!src || !tex || !isSafeInlineTex(tex)) continue
+    const sourceAt = sourceText.indexOf(src, 0)
+    if (sourceAt < 0) continue
+    const span = whitespaceInsensitiveSpan(targetText, src, from)
+    if (!span) continue
+    const [a, b] = span
+    if (out.some(([x, y]) => a < y && b > x)) {
+      from = b
+      continue
+    }
+    const before = targetText[a - 1] ?? ''
+    const after = targetText[b] ?? ''
+    const wordChar = /[A-Za-z0-9_]/
+    if ((wordChar.test(src[0]) && wordChar.test(before)) || (wordChar.test(src[src.length - 1]) && wordChar.test(after))) {
+      from = b
+      continue
+    }
+    if (src === 'a' && likelyArticle(targetText, a, b)) {
+      from = b
+      continue
+    }
+    out.push([a, b, tex])
+    from = b
   }
   out.sort((a, b) => a[0] - b[0])
   return out
@@ -506,7 +690,10 @@ export function buildPlain(items: TextItem[], trans: Map<number, string>, view: 
       page = it.page
       out.push(`—— 第 ${page} 页 ——`)
     }
-    const t = trans.get(it.ord)
+    // 导出/复制是纯文本路径，不经过 TextReader 的样式标记清洗；旧缓存中的
+    // PDB/PDI/PDNL 保护标记不能泄漏到导出的正文里。
+    const rawT = trans.get(it.ord)
+    const t = rawT === undefined ? undefined : stripTaggedFormat(rawT).text
     if (view === 'text') out.push(it.text)
     else if (view === 'target') out.push(t ?? it.text)
     else out.push(t ? `${it.text}\n${t}` : it.text)

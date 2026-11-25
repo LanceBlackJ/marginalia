@@ -40,6 +40,29 @@ def test_three_line_table_region_is_found_below_its_caption(tmp_path):
     assert 95 <= t.y0 <= 101 and 329 <= t.y1 <= 332 and t.x0 <= 58 and t.x1 >= 538
 
 
+def test_side_by_side_tables_do_not_share_the_other_caption_as_boundary(tmp_path):
+    """双栏同一行的两个表题都应得到自己的表格区域。"""
+    doc = pymupdf.open()
+    page = doc.new_page(width=594, height=792)
+    page.insert_text((44, 70), "TABLE I", fontsize=9, fontname="helv")
+    # 用轻微的 y 偏移避免 PDF 文字层把双栏题目合并成一个 block，
+    # 仍然保持两张表处在同一页、同一上部区域。
+    page.insert_text((308, 80), "TABLE II", fontsize=9, fontname="helv")
+    for x0, x1 in ((44, 290), (308, 554)):
+        for y in (92, 108, 124, 150):
+            page.draw_line((x0, y), (x1, y), width=0.6)
+        for row, y in enumerate((98, 114, 130)):
+            page.insert_text((x0 + 8, y), f"row {row}  1.00  2.00  3.00", fontsize=8, fontname="helv")
+    path = tmp_path / "side-by-side.pdf"
+    doc.save(path)
+    doc.close()
+    check = pymupdf.open(path)
+    tables = [r for r in detect_regions(check[0], 594, 792) if r.table]
+    assert len(tables) == 2
+    assert any(t.x0 < 60 and t.x1 < 300 for t in tables)
+    assert any(t.x0 > 300 and t.x1 > 540 for t in tables)
+
+
 def test_text_only_table_is_found_without_rules(tmp_path):
     doc = pymupdf.open(_make(tmp_path / "t.pdf", with_rules=False))
     tables = [r for r in detect_regions(doc[0], 595, 791) if r.table]

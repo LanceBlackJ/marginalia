@@ -136,7 +136,21 @@ class AIService:
                 raise ApiError("bad_request", "选中内容已经是中文，无需翻译")
             provider, cfg = self.provider()
             choice = choose_model(TaskType.TRANSLATE, cfg)
-            digest = hashlib.sha256(retrieval.reader.normalize(text).encode()).hexdigest()[:32]
+            raw_math = None
+            if paper_id and passage_ord is not None:
+                # 以数据库里的原始解析结果作为缓存指纹；即使前端已带了
+                # 清洗后的列表，全文翻译和重新翻译也必须使用同一个缓存键。
+                with self.app.db.session() as conn:
+                    row = conn.execute("SELECT math_json FROM passages WHERE paper_id = ? AND ord = ?", (paper_id, passage_ord)).fetchone()
+                raw_math = inline_math.flatten_runs(json.loads(row["math_json"])) if row and row["math_json"] else None
+            original_math = raw_math
+            if raw_math is None:
+                raw_math = math
+            math = inline_math.math_runs_for_text(text, raw_math)
+            digest_text = retrieval.reader.normalize(text)
+            if original_math is not None and inline_math.math_runs_need_refresh(text, original_math):
+                digest_text += "\x1fmath-runs-v2"
+            digest = hashlib.sha256(digest_text.encode()).hexdigest()[:32]
             if not paper_id and not force:  # 发现页里的摘要：也存下来，翻译过就不再调用模型
                 zh = textcache.get(self.app, "text", text)
                 if zh:
@@ -155,7 +169,7 @@ class AIService:
 
                 if hit and translation_usable(text, hit["translation"], math):
                     yield "meta", {"model": hit["model"], "cached": True}
-                    yield "done", {"translation": formatguard.display(hit["translation"]), "model": hit["model"], "cached": True,
+                    yield "done", {"translation": citeguard.tidy(formatguard.display(hit["translation"])), "model": hit["model"], "cached": True,
                                    "usage": {"prompt_tokens": 0, "completion_tokens": 0}}
                     return
             section_title = None
@@ -164,10 +178,6 @@ class AIService:
                 section_title = retrieval.reader.get_passage(self.app, paper_id, passage_ord)["section_title"]
             elif matches:
                 section_title = matches[0]["section_title"]
-            if math is None and paper_id and passage_ord is not None:  # 前端没带公式列表：用这一段解析时还原出的行内公式
-                with self.app.db.session() as conn:
-                    row = conn.execute("SELECT math_json FROM passages WHERE paper_id = ? AND ord = ?", (paper_id, passage_ord)).fetchone()
-                math = inline_math.flatten_runs(json.loads(row["math_json"])) if row and row["math_json"] else None
             fslots: set[int] = set()
             # 文献引用、行内公式不翻译：先换成占位符，译完再放回去（公式放回的是原来的文字，前端靠它把译文里的公式也渲染出来）
             masked, cmap = citeguard.mask(text, math, None, fslots)
@@ -195,6 +205,7 @@ class AIService:
             if not out:
                 raise LLMError("provider_error", "模型没有返回译文，请重试。")
             out = citeguard.append_missing(out, cmap, used, fslots)  # 模型丢了的公式补在末尾，不让公式悄悄消失
+            out = citeguard.tidy(out)
             u = self._log_usage(TaskType.TRANSLATE, choice.model, acc["usage"], messages, out, paper_id)
             if paper_id:
                 with self.app.db.session() as conn:
@@ -224,7 +235,7 @@ class AIService:
         from .fulltranslate import translation_usable
         from . import formatguard
 
-        return formatguard.display(hit["translation"]) if translation_usable(text, hit["translation"]) else None
+        return citeguard.tidy(formatguard.display(hit["translation"])) if translation_usable(text, hit["translation"]) else None
 
     # ---- 研究问答 ----
     async def _plan_terms(self, provider: LLMProvider, cfg: dict, question: str, sel_text: str, title: str,

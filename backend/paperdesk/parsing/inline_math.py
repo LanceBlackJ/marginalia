@@ -34,6 +34,10 @@ OPERATORS.update({
     "∼": "\\sim ", "⊥": "\\perp ", "⊤": "\\top ", "∀": "\\forall ", "∃": "\\exists ", "∘": "\\circ ", "⋅": "\\cdot ", "∧": "\\wedge ",
     "∨": "\\vee ", "⊙": "\\odot ", "⊗": "\\otimes ", "⊕": "\\oplus ", "←": "\\leftarrow ", "⇒": "\\Rightarrow ", "↦": "\\mapsto ",
     "⟨": "\\langle ", "⟩": "\\rangle ", "⌈": "\\lceil ", "⌉": "\\rceil ", "⌊": "\\lfloor ", "⌋": "\\rfloor ",
+    # Computer Modern 的正体/符号字体会把集合括号作为独立 span 输出。
+    # 它们和等号、普通括号一样是公式结构的一部分，不能因为不是变量
+    # 就让整簇退回为“等待识别”的纯文本。
+    "{": "\\{", "}": "\\}",
     "⊇": "\\supseteq ", "⊃": "\\supset ", "∖": "\\setminus ", "≜": "\\triangleq ", "⋯": "\\cdots ", "∣": "|",
 })
 ELLIPSIS_3 = ""  # 自定义编码里的 ⋯
@@ -43,7 +47,7 @@ CM_SYMBOLS = {"¼": "=", "ð": "(", "Þ": ")", "2": "\\in ", "þ": "+", "\x1a": 
 CM_ITALIC_PUNCT = {";": ",", ":": ":", " ": " ", ".": ".", ",": ","}
 MACOPEN = {"R": "\\mathbb{R}", "N": "\\mathbb{N}", "Z": "\\mathbb{Z}", "Q": "\\mathbb{Q}", "C": "\\mathbb{C}"}
 
-MATHFONT_RE = re.compile(r"cmmi|cmsy|cmex|tex_cm|maths|stix|symbol|mathematical|cambria\s*math|macopen|msbm|msam", re.I)
+MATHFONT_RE = re.compile(r"cmmi|cmsy|cmex|tex_cm|maths|stix|symbol|mathematical|cambria\s*math|macopen|msbm|msam|mt2h", re.I)
 _BODY_FONT = ("minionpro", "times", "helvetica", "whitney", "arial", "calibri", "garamond")
 _ITALIC_FONT = re.compile(r"italic|-it\d*$|oblique", re.I)
 _SCRIPT_TEXT = re.compile(r"^[A-Za-z0-9,;:=+\-−()  ]+$")  # 上下标里可以有的字符：字母数字、逗号、运算符、括号
@@ -96,6 +100,9 @@ def normalize_tex(tex: str | None, bar_variables: set[str] | None = None) -> str
     混入的引号。真正无法判断的公式保留原样，交给前端显示原文或视觉识别。
     """
     t = unicodedata.normalize("NFKC", str(tex or "")).strip()
+    # 某些 OCR/翻译输出会把常见的 \mathrm 命令截成 \mathr；这是一个
+    # 明确的 TeX 命令截断，不应原样落到阅读器里，否则整段会显示成反斜杠文本。
+    t = re.sub(r"\\mathr(?=\s*\{)", r"\\mathrm", t)
     # Nature/AdvOT 数学字体的 overbar glyph 常被提取为 U+0001 + d。
     # 它是覆盖在变量上方的独立字形，不是正文控制字符。
     t = re.sub(r"[\x01\x03]\s*([A-Za-z])", r"\\bar{\1}", t)
@@ -120,6 +127,7 @@ def normalize_math_text(text: str | None, bar_variables: set[str] | None = None)
     避免把未知字形擅自变成公式。
     """
     t = str(text or "")
+    t = re.sub(r"\\mathr(?=\s*\{)", r"\\mathrm", t)
     variables = set(bar_variables or ()) | _bar_variables(t)
     # 两种字体编码的上横线顺序不同：有的在变量前输出控制字符，
     # 有的在变量后输出 U+00AF。两者都只在变量本身明确可定位时恢复。
@@ -140,6 +148,326 @@ def normalize_math_text(text: str | None, bar_variables: set[str] | None = None)
         t,
     )
     return t
+
+
+def infer_tex_from_candidate(src: str | None, parts: list[dict] | None = None) -> str | None:
+    """Conservatively complete a text-layer inline-math candidate.
+
+    The geometric recognizer deliberately leaves a candidate pending when a
+    font mapping is incomplete.  A small number of PDFs, however, contain a
+    complete formula in the text layer while ``build_tex`` cannot decode one
+    glyph.  In that case we can reconstruct the formula from the already
+    recognized parts and from unambiguous Unicode math symbols.  This helper
+    never turns ordinary prose into math: the parts path requires every part
+    to be found in order, while the text path requires a strong math marker
+    and rejects unbalanced or trailing expressions.
+    """
+    value = str(src or "").strip()
+    if not value:
+        return None
+    # Replacement glyphs mean the text layer lost at least one symbol.  Do
+    # not manufacture a seemingly valid LaTeX string from the surviving
+    # letters; keep it as an unresolved candidate for the visual/LLM path.
+    if any(ch in value for ch in ("\ufffd", "§")):
+        return None
+
+    if parts:
+        cursor = 0
+        rebuilt: list[str] = []
+        for part in parts:
+            raw = str(part.get("src") or "")
+            tex = normalize_tex(part.get("tex"))
+            if not raw or not tex:
+                return None
+            pos = value.find(raw, cursor)
+            if pos < 0:
+                # Some PDF text layers differ only in whitespace between a
+                # base and its script.  The source must still be consumed in
+                # order; otherwise do not guess.
+                compact = re.sub(r"\s+", "", value[cursor:])
+                raw_compact = re.sub(r"\s+", "", raw)
+                if not raw_compact or not compact.startswith(raw_compact):
+                    return None
+                pos = cursor
+                end = cursor + len(raw)
+            else:
+                end = pos + len(raw)
+            rebuilt.append(value[cursor:pos])
+            rebuilt.append(tex)
+            cursor = end
+        rebuilt.append(value[cursor:])
+        candidate = "".join(rebuilt)
+        candidate = re.sub(r"ˆ\s*([A-Za-z])", r"\\hat{\1}", candidate)
+        candidate = re.sub(r"˜\s*([A-Za-z])", r"\\tilde{\1}", candidate)
+        candidate = re.sub(r"¯\s*([A-Za-z])", r"\\bar{\1}", candidate)
+        candidate = normalize_tex(candidate)
+        if safe_tex(candidate) and re.search(r"[A-Za-z\\]", candidate):
+            return candidate
+
+    # These are strong signals that the candidate is a mathematical
+    # expression rather than an italic English word or a list number.
+    strong = (
+        any(ch in value for ch in "∈∉∀∃≤≥≠≈→×÷±√∞∗*ˆ˜¯≜")
+        or any(ch in value for ch in GREEK)
+        # A vector assignment can be split at a PDF line boundary while its
+        # text layer still contains the complete expression, for example
+        # ``x = [p T v T q T]T``.  The brackets/equality are sufficient
+        # evidence here; ordinary prose almost never has this shape.
+        or bool(re.search(r"=\s*\[[^\]]{2,}\]", value))
+    )
+    if not strong:
+        return None
+    if value.endswith(("=", "+", "−", "-", "×", "÷", "∈", "→")):
+        return None
+
+    candidate = value
+    # Protect set braces from the later TeX commands we add.  Braces that
+    # belong to those commands must stay grouping braces; only braces that
+    # came from the PDF text are converted to visible set delimiters.
+    candidate = candidate.replace("{", "\x01").replace("}", "\x02")
+    # Accents are emitted as a separate character by several PDF encodings.
+    for raw, tex in sorted(GREEK.items(), key=lambda item: len(item[0]), reverse=True):
+        candidate = candidate.replace(raw, tex + " ")
+    for raw, tex in sorted(OPERATORS.items(), key=lambda item: len(item[0]), reverse=True):
+        if raw in candidate:
+            candidate = candidate.replace(raw, tex)
+
+    candidate = re.sub(r"ˆ\s*([A-Za-z])", r"\\hat{\1}", candidate)
+    candidate = re.sub(r"˜\s*([A-Za-z])", r"\\tilde{\1}", candidate)
+    candidate = re.sub(r"¯\s*([A-Za-z])", r"\\bar{\1}", candidate)
+
+    # Some Computer Modern exports flatten subscript/superscript glyphs into
+    # adjacent text: ``aj(ˆs, c(aj))``.  In a candidate that already contains
+    # a mathematical accent, these compact identifier/call forms are
+    # unambiguous and can be rebuilt without consulting a paper-specific
+    # symbol table.  Apply this after operator conversion so the grouping
+    # braces we add are not mistaken for visible set delimiters.
+    candidate = re.sub(r"\b([A-Za-z])([A-Za-z])(?=\s*\()", r"\1_{\2}", candidate)
+    # Coefficient arguments are another common flattened-PDF form:
+    # ``c(aj)`` after a comma represents ``c_a^{(j)}``, while the generic
+    # function form below remains the safer interpretation elsewhere.
+    candidate = re.sub(
+        r",\s*c\(([A-Za-z])([A-Za-z])\)",
+        r", c_{\1}^{(\2)}",
+        candidate,
+    )
+    # A flattened ``f(xi)`` is most safely read as a function whose argument
+    # has a subscript (``f(x_i)``).  Compact indexed-parameter forms such as
+    # ``a_j(..., c(aj))`` are handled by the geometry/parts path above, where
+    # the original sub/superscript baselines are available.
+    candidate = re.sub(r"\b([A-Za-z])\(([A-Za-z])([A-Za-z])\)", r"\1(\2_{\3})", candidate)
+    candidate = re.sub(r"\b([A-Za-z])\(([A-Za-z])\s*\*\s*$", r"\1_{\2}^{(*)}", candidate)
+
+    # The extraction layer commonly places a subscript digit or capital
+    # index after a base: ``τ 2`` / ``tK−1`` / ``T∗``.  Only apply these
+    # rewrites inside a candidate that already has a strong math marker.
+    candidate = re.sub(r"(\\(?:[A-Za-z]+)|[A-Za-z])\s+(\d+)", r"\1_{\2}", candidate)
+    candidate = re.sub(r"([A-Za-z])([A-Z])\s*([+-])\s*(\d+)", r"\1_{\2\3\4}", candidate)
+    candidate = re.sub(r"([A-Za-z])\s*\*", r"\1^{*}", candidate)
+    # In vector displays, a separated capital T is the transpose marker, not
+    # a second vector component.  Restrict this to bracketed expressions so
+    # normal prose such as ``the T cell`` is never changed.
+    candidate = re.sub(
+        r"\[[^\]]*\]",
+        lambda m: re.sub(r"\b([A-Za-z])\s+T\b", r"\1^{T}", m.group(0)),
+        candidate,
+    )
+    candidate = re.sub(r"(\])T\b", r"\1^{T}", candidate)
+    candidate = re.sub(r"\\(forall|exists)\s*([A-Za-z])", r"\\\1 \\mathit{\2}", candidate)
+    candidate = re.sub(r"(?<=\\in)\s+([A-Z])\b", r" \\mathbb{\1}", candidate)
+    # If a set comprehension already established ``s_i`` in its first
+    # element, reuse that subscript in the repeated defining condition;
+    # do not invent subscripts in ordinary products such as ``ih``.
+    if r"s_{i}" in candidate and "\x01" in candidate and "|" in candidate:
+        candidate = re.sub(r"(?<![A-Za-z\\])si(?=\s*=)", r"s_{i}", candidate)
+    candidate = re.sub(r"\\\\(alpha|beta|gamma|delta|epsilon|eta|theta|lambda|mu|nu|xi|pi|rho|sigma|tau|phi|chi|psi|omega)\\s+", r"\\\1 ", candidate)
+    candidate = re.sub(r"\s+", " ", candidate).strip()
+    candidate = candidate.replace("\x01", r"\{").replace("\x02", r"\}")
+    if not safe_tex(candidate):
+        return None
+    return candidate
+
+
+# 有些 PDF 的文字层已经把公式写成了 TeX，但没有同步写入 math_json：
+# 例如 ``\beta_{1}``、``\mathrm{Ca^{2+}}``、``i_{f}``。这不是要猜公式，
+# 而是把文字层明确存在的 TeX 片段恢复成可保护、可渲染的行内公式。
+_RAW_TEX_COMMANDS = frozenset({
+    "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta", "theta", "vartheta",
+    "iota", "kappa", "lambda", "mu", "nu", "xi", "pi", "varpi", "rho", "varrho", "sigma", "varsigma",
+    "tau", "upsilon", "phi", "varphi", "chi", "psi", "omega", "Gamma", "Delta", "Theta", "Lambda",
+    "Xi", "Pi", "Sigma", "Phi", "Psi", "Omega", "mathrm", "mathit", "mathbf", "mathbb", "mathcal",
+    "mathsf", "mathtt", "operatorname", "text", "textrm", "bar", "overline", "underline", "hat", "tilde",
+    "vec", "dot", "ddot", "frac", "dfrac", "tfrac", "sqrt", "sum", "prod", "int", "partial", "nabla",
+    "cdot", "times", "pm", "mp", "le", "leq", "ge", "geq", "neq", "approx", "sim", "in", "notin",
+    "mid", "vert", "Vert", "left", "right", "log", "ln", "exp", "sin", "cos", "tan", "max", "min",
+})
+
+
+def _consume_tex_group(text: str, start: int) -> int:
+    if start >= len(text) or text[start] != "{":
+        return start
+    depth = 0
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return start
+
+
+def _consume_tex_script(text: str, start: int) -> int:
+    if start >= len(text) or text[start] not in "_^":
+        return start
+    i = start + 1
+    while i < len(text) and text[i].isspace():
+        i += 1
+    if i < len(text) and text[i] == "{":
+        return _consume_tex_group(text, i)
+    if i < len(text) and (text[i].isalnum() or text[i] in "+-*()"):
+        return i + 1
+    return start
+
+
+def extract_tex_runs(text: str | None) -> list[dict]:
+    """从文字层中提取明确的裸 TeX 和带上下标变量。
+
+    只消费命令自己的参数/上下标，绝不把命令后面的整句英文吞进公式。
+    这是对旧解析结果和翻译缓存的通用兜底，不依赖某篇文章或某个符号。
+    """
+    value = normalize_math_text(text)
+    out: list[dict] = []
+    occupied: list[tuple[int, int]] = []
+    for m in re.finditer(r"\\([A-Za-z]+)", value):
+        command = m.group(1)
+        if command not in _RAW_TEX_COMMANDS:
+            continue
+        end = m.end()
+        cursor = end
+        consumed_argument = False
+        while cursor < len(value):
+            probe = cursor
+            while probe < len(value) and value[probe].isspace():
+                probe += 1
+            if probe < len(value) and value[probe] == "{":
+                after = _consume_tex_group(value, probe)
+                if after == probe:
+                    break
+                end, cursor, consumed_argument = after, after, True
+                continue
+            if probe < len(value) and value[probe] in "_^":
+                after = _consume_tex_script(value, probe)
+                if after == probe:
+                    break
+                end, cursor, consumed_argument = after, after, True
+                continue
+            break
+        if not consumed_argument and command not in {
+            "alpha", "beta", "gamma", "delta", "epsilon", "theta", "lambda", "mu", "nu", "xi", "pi",
+            "rho", "sigma", "tau", "phi", "chi", "psi", "omega", "partial", "nabla", "sum", "prod", "int",
+        }:
+            continue
+        if end <= m.start() or any(m.start() < b and end > a for a, b in occupied):
+            continue
+        src = value[m.start():end]
+        tex = normalize_tex(src)
+        if tex and safe_tex(tex):
+            out.append({"src": src, "tex": tex})
+            occupied.append((m.start(), end))
+
+    # 没有反斜杠的裸变量下标/幂也经常被 PDF 文字层直接保存进 text。
+    for m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z](?:\s*[_^]\s*(?:\{[^{}]{1,32}\}|[A-Za-z0-9+*()\-]))+)(?![A-Za-z0-9_])", value):
+        if any(m.start() < b and m.end() > a for a, b in occupied):
+            continue
+        src = m.group(1)
+        tex = re.sub(r"\s*([_^])\s*", r"\1", src)
+        tex = normalize_tex(tex)
+        if safe_tex(tex):
+            out.append({"src": src, "tex": tex})
+            occupied.append((m.start(), m.end()))
+    return out
+
+
+def math_runs_for_text(text: str | None, runs: list[dict] | None = None) -> list[dict]:
+    """合并解析器已有公式和文字层明确写出的 TeX，并做一次重叠清理。"""
+    normalized = normalize_math_text(text)
+    return clean_math_runs(normalized, [*(runs or []), *extract_tex_runs(normalized)])
+
+
+def collapse_repeated_math_text(text: str | None, runs: list[dict] | None = None) -> tuple[str, list[dict]]:
+    """删除 PDF 文字层把同一个数学片段连续复制多次造成的伪重复。
+
+    少数 PDF 的数学字体会在文字层输出同一段字形数次。之前只清理了
+    重叠的 span；如果这些 span 被导出成相邻的字符串，阅读器会把它们
+    当成正文重复显示，甚至让一条公式在译文保护时重复出现。这里只处理
+    同一个、较长的数学片段在极短标点/空白间隔内连续重复的情况；单个
+    变量、普通函数调用和正常的 ``x, x`` 等合法重复不会被改动。
+    """
+    value = normalize_math_text(text)
+    cleaned = clean_math_runs(value, runs)
+    if not value or not cleaned:
+        return value, cleaned
+
+    candidates: list[tuple[int, int, dict]] = []
+    seen_positions: set[tuple[int, int, str, str]] = set()
+    for run in cleaned:
+        src = str(run.get("src") or "")
+        compact = src.strip()
+        # 只对足够长、带明显数学结构的片段启用；这样不会删除正常重复的
+        # 单字母变量、短函数名或普通列表文本。
+        if len(compact) < 10 or not any(ch in compact for ch in "=→×÷±≤≥≠∈∉[]{}()\\"):
+            continue
+        start = 0
+        while True:
+            hit = value.find(src, start)
+            if hit < 0:
+                break
+            end = hit + len(src)
+            before = value[hit - 1] if hit else ""
+            after = value[end] if end < len(value) else ""
+            if (src[0].isalnum() and before.isalnum()) or (src[-1].isalnum() and after.isalnum()):
+                start = hit + 1
+                continue
+            marker = (hit, end, str(run.get("src") or ""), normalize_tex(run.get("tex")))
+            if marker not in seen_positions:
+                candidates.append((hit, end, run))
+                seen_positions.add(marker)
+            start = hit + 1
+
+    if not candidates:
+        return value, cleaned
+    remove: list[tuple[int, int]] = []
+    by_signature: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    for start, end, run in candidates:
+        key = (str(run.get("src") or "").strip(), normalize_tex(run.get("tex")))
+        by_signature.setdefault(key, []).append((start, end))
+    for occurrences in by_signature.values():
+        occurrences.sort()
+        for previous, current in zip(occurrences, occurrences[1:]):
+            gap = value[previous[1]:current[0]]
+            if len(gap) <= 8 and re.fullmatch(r"[\s,;:，；：、·•|/\\-]*", gap or ""):
+                remove.append(current)
+    if not remove:
+        return value, cleaned
+    remove.sort()
+    out: list[str] = []
+    cursor = 0
+    for start, end in remove:
+        if start < cursor:
+            continue
+        out.append(value[cursor:start])
+        cursor = end
+    out.append(value[cursor:])
+    collapsed = re.sub(r"[ \t]{2,}", " ", "".join(out))
+    return collapsed, clean_math_runs(collapsed, cleaned)
 
 
 def _is_italic(s) -> bool:
@@ -290,7 +618,9 @@ def _decode_plain(s) -> str | None:
         if word == "√":
             return RADICAL  # 被开方式有多长要看后面的片段，由 build_tex 决定在哪里收尾
         return {"P": "\\sum ", "X": "\\sum ", "Q": "\\prod ", "∫": "\\int "}.get(word)  # 行内的求和、连乘、积分（layout 已把 CMEX 的 R / Z 改成 ∫）
-    if "macopen" in low:
+    # MathTime 的 MT2HRBT 等字体用普通字母编码黑板体（例如 R^3）。
+    # 这些字母不能留在正文里，否则上标 3 也无法和底字母组成完整公式。
+    if "macopen" in low or "mt2h" in low:
         return MACOPEN.get(t.strip())
     if _CM_TEXT_FONT.match(s.font) and _WORD2.search(t):
         # CM 正体里的函数名（“) = max(0”）：max 写成 \max；其余字符照常解码
@@ -389,12 +719,149 @@ _GREEK_COMMAND = r"(?:alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa|l
 
 
 def safe_tex(tex: str | None) -> bool:
-    """字体映射异常形成“希腊命令 + 裸英文单词”时，不静默渲染伪公式。"""
+    """拒绝明显不完整的 TeX，避免把文字层噪声渲染成伪公式。
+
+    这里是安全闸门，不负责猜公式内容。任何括号/花括号不配平、只有
+    标点的上下标、或把上下标顺序读成 ``N_{-}^{sf}1`` 一类的结构都交给
+    后续的候选识别器，而不是直接显示成一个看似正式的公式。
+    """
     if not tex:
         return False
     if re.fullmatch(r"\s*[\(\[（【]?\s*\d+(?:\.\d+)?\s*[\)\]）】]?\s*", tex):
         return False
+    # 只按未转义的大括号检查配平；\{ 和 \} 是正文中明确的集合符号，
+    # 不应被当成 TeX 分组括号。
+    stack = 0
+    escaped = False
+    for ch in tex:
+        if ch == "\\" and not escaped:
+            escaped = True
+            continue
+        if ch == "{" and not escaped:
+            stack += 1
+        elif ch == "}" and not escaped:
+            stack -= 1
+            if stack < 0:
+                return False
+        escaped = False
+    if stack != 0:
+        return False
+    # 集合符号会成对出现。一个孤立的 ``\}``（例如文字层把 ``1}``
+    # 错映成 ``1\}``）不是合法的公式片段；同样不接受不成对的 ``\{``。
+    if tex.count(r"\{") != tex.count(r"\}"):
+        return False
+    # 上下标只有一个运算符时，通常是 PDF 字体把相邻字符的层级读乱了；
+    # 合法的负号指数至少还应包含一个数字/变量。
+    # A superscript star is a valid literature/math marker (``Y^*``), unlike
+    # a bare arithmetic operator.  Keep rejecting the latter but do not treat
+    # the star form as an incomplete formula.
+    if re.search(r"[_^]\{\s*[+\-/=]\s*\}", tex):
+        return False
+    # 这种形态来自同一行中上下标和尾部数字的错序，不是可靠的数学结构。
+    if re.search(r"[_^]\{\s*[-+]\s*\}\s*\^?\{[^{}]+\}\s*\d", tex):
+        return False
     return re.search(rf"\\{_GREEK_COMMAND}\s+[A-Za-z]{{2,}}\b", tex) is None
+
+
+_LEGACY_MATH_WORDS = _SHORT_WORDS | {"a"}
+_STANDALONE_MATH_SYMBOLS = frozenset({"→", "←", "↔", "↦", "⇒", "⇐", "⇔", "⟶", "⟵", "⟷"})
+
+
+def _likely_plain_single_letter(text: str, start: int, end: int) -> bool:
+    """判断孤立字母是否只是正文，而不是需要公式引擎的变量。
+
+    PDF 中的斜体排版会让普通正文里的 ``a``/``A`` 看起来像数学字母。
+    只有在定义语境（``where x is`` / ``let a`` 等）或紧邻公式标点时才
+    保留这种单字母候选；这样既避免把英文冠词渲染成公式，也不影响
+    ``tr(A)``、``x = ...`` 这类有明确数学边界的表达式。
+    """
+    letter = text[start:end].strip()
+    if len(letter) != 1 or not letter.isalpha():
+        return False
+    left_char = next((c for c in reversed(text[:start]) if not c.isspace()), "")
+    right_char = next((c for c in text[end:] if not c.isspace()), "")
+    if left_char in "=+-−*/<>∈∑∫^_([{,;:" or right_char in "=+-−*/<>∈∑∫^_)]},;:":
+        return False
+    left = re.search(r"([A-Za-z]{2,})\s*$", text[:start])
+    right = re.match(r"\s*([A-Za-z]{2,}|[\u3400-\u9fff])", text[end:])
+    previous = left.group(1).lower() if left else ""
+    # ``where a``、``let a``、``agent a`` 等是定义变量的常见语境。
+    if previous in {"where", "let", "variable", "parameter", "constant", "coefficient", "action", "agent"}:
+        return False
+    next_word = right.group(1).lower() if right else ""
+    # ``use x to denote`` / ``denote x`` 是变量语境；``a tuple``、
+    # ``a function`` 等则是普通正文。没有定义语境或数学边界时，单字母
+    # 只承担正文角色，避免把机构名首字母、冠词和序号伪装成公式。
+    if next_word in {"is", "are", "was", "be", "as", "to", "denote", "denotes", "represents", "representing"}:
+        return False
+    return bool(right)
+
+
+def clean_math_runs(text: str, runs: list[dict] | None) -> list[dict]:
+    """清理旧解析结果中重叠或误把普通短词当公式的片段。
+
+    旧版解析器可能同时留下 ``a``、``at`` 和 ``a_{t}``，翻译占位符会先
+    替换短片段，结果就会出现“a 是…… at”或把完整下标公式拆碎。这里按
+    原文坐标取最长、不重叠的片段；这既用于阅读渲染，也用于翻译保护。
+    """
+    if not text or not runs:
+        return list(runs or [])
+    candidates: list[tuple[int, int, int, dict]] = []
+    for order, run in enumerate(runs):
+        src = str(run.get("src") or "")
+        tex = str(run.get("tex") or "")
+        # 规则解析不完整但已经带有页码/坐标的候选必须保留，供后续的
+        # 本地/视觉公式识别使用。旧逻辑把 tex 为空的候选全部丢掉，导致
+        # 解析器虽然发现了公式，入库后却永远停在“等待识别公式”。
+        candidate_only = not tex and bool(run.get("bbox") or run.get("line") or run.get("page") is not None)
+        # 先用同一套 TeX 规范化判断安全性。比如 ``\partial \beta all``
+        # 是旧字体映射留下的可修复形式，不能在翻译保护前被误判为伪公式。
+        normalized_tex = normalize_tex(tex)
+        if not src or (not candidate_only and (not tex or not safe_tex(normalized_tex))):
+            continue
+        compact = src.strip().lower()
+        if compact in _LEGACY_MATH_WORDS and compact != "a":
+            continue
+        if src.strip() in _STANDALONE_MATH_SYMBOLS:
+            # A lone arrow in an example sentence (``... → no``) is prose
+            # punctuation.  Arrows inside a real expression remain part of a
+            # larger candidate and are unaffected.
+            continue
+        start = 0
+        while True:
+            hit = text.find(src, start)
+            if hit < 0:
+                break
+            end = hit + len(src)
+            before = text[hit - 1] if hit else ""
+            after = text[end] if end < len(text) else ""
+            if (src[0].isalnum() and before.isalnum()) or (src[-1].isalnum() and after.isalnum()):
+                start = hit + 1
+                continue
+            if len(src.strip()) == 1 and src.strip().isalpha() and _likely_plain_single_letter(text, hit, end):
+                start = hit + 1
+                continue
+            candidates.append((hit, -(end - hit), order, run))
+            start = hit + 1
+    chosen: list[tuple[int, int, int, dict]] = []
+    for start, _neg_len, _order, run in sorted(candidates, key=lambda x: (x[0], x[1], x[2])):
+        end = start + len(str(run.get("src") or ""))
+        if any(start < b and end > a for a, b, _o, _r in chosen):
+            continue
+        chosen.append((start, end, _order, run))
+    chosen.sort(key=lambda x: x[0])
+    return [run for _a, _b, _o, run in chosen]
+
+
+def math_runs_need_refresh(text: str, runs: list[dict] | None) -> bool:
+    """旧缓存是否需要因公式片段清理而重新翻译。"""
+    before = [(str(r.get("src") or ""), str(r.get("tex") or "")) for r in runs or []]
+    after = [(str(r.get("src") or ""), str(r.get("tex") or "")) for r in clean_math_runs(text, runs)]
+    if before != after:
+        return True
+    # 旧译文可能是在 TeX 规范化前生成的：可修复的字体映射公式当时
+    # 没有被保护，必须让它换一个缓存键重新翻译。
+    return any(str(r.get("tex") or "") != normalize_tex(r.get("tex")) for r in runs or [])
 
 
 def _cm_text_math(s, t: str) -> bool:
@@ -431,6 +898,15 @@ def _level(s, base_size: float, base_line: float) -> str:
         if d > 0.12 * base_size:
             return "sub"
         if d < -0.18 * base_size:
+            return "sup"
+        # 部分 PDF 把上下标的 baseline 人为对齐到正文行，单看 baseline
+        # 会把 ``τ₁``、``R³`` 输出成 ``\tau 1``、``\mathbb R3``。此时用
+        # 字形顶部相对正文顶部的位置补判；真实 bbox 没有被聚类阶段改写。
+        body_top = base_line - 0.78 * base_size
+        top_delta = s.y0 - body_top
+        if top_delta > 0.12 * base_size:
+            return "sub"
+        if top_delta < -0.08 * base_size:
             return "sup"
         if s.size <= 0.75 * base_size:
             # 有的版式（ACM 的 CMMI）下标只比基线低 1 磅：字号明显更小（≤75%）又有一点偏移，就是上下标，不是正文

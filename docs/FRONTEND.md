@@ -142,7 +142,7 @@ npm run dev:web
   发送内容摘要、escalate 提示、无法核实引用样式、中途停止、未配置模型引导）、论文概览、笔记
 - 设置：AI 模型（含连接测试、价格与预算）、API 管理（用量）、数据与隐私（发送记录）、文件管理、外观、通用、快捷键
 - 任务中心：列表/详情/日志/取消/重试，自适应轮询
-- Electron：后端进程管理、safeStorage 加密 Key 并推送后端内存、contextIsolation + sandbox、CSP、`openExternal` 仅 http/https
+- Electron：后端进程管理、safeStorage 加密 Key 并推送后端内存、contextIsolation + sandbox、CSP、`openExternal` 仅 http/https；PDF 阅读器会显示原始 Link annotation，外部链接交给系统浏览器，内部链接跳转到 PDF 目标页；“更多”里可用默认 PDF 程序打开当前论文的原始文件
 
 ## 6. 已知限制 / 注意
 

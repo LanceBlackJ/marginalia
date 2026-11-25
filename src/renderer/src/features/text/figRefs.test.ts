@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { findFigRefs, labelKey, splitFigRefs } from './figRefs'
+import { findFigRefs, labelKey, splitFigRefs, splitPanelKey } from './figRefs'
 
 describe('图表标签的规范化', () => {
   it('不同写法归到同一个键', () => {
@@ -9,6 +9,8 @@ describe('图表标签的规范化', () => {
     expect(labelKey('Table 3')).toBe('table 3')
     expect(labelKey('Extended Data Fig. 1')).toBe('extended data fig 1')
     expect(labelKey('Supplementary Table 1')).toBe('supplementary table 1')
+    expect(labelKey('Figure 2(a)')).toBe('fig 2a')
+    expect(labelKey('Fig. 2b')).toBe('fig 2b')
     expect(labelKey('图 2')).toBeNull()
     expect(labelKey(null)).toBeNull()
   })
@@ -18,10 +20,17 @@ describe('正文里的图表引用', () => {
   it('识别 Fig.、Figure、Table，子图字母并入同一张图', () => {
     const t = 'As shown in Fig. 3a and Figure 2, see Table 4 for details.'
     expect(findFigRefs(t).map((r) => [t.slice(r.start, r.end), r.key])).toEqual([
-      ['Fig. 3a', 'fig 3'],
+      ['Fig. 3a', 'fig 3a'],
       ['Figure 2', 'fig 2'],
       ['Table 4', 'table 4']
     ])
+  })
+
+  it('保留带括号的子图编号，并能拆回整图和子图', () => {
+    const t = 'See Fig. 2(a), Fig. 2b and Figure 3.'
+    expect(findFigRefs(t).map((r) => r.key)).toEqual(['fig 2a', 'fig 2b', 'fig 3'])
+    expect(splitPanelKey('fig 2a')).toEqual({ base: 'fig 2', panel: 'a' })
+    expect(splitPanelKey('fig 3')).toEqual({ base: 'fig 3', panel: null })
   })
 
   it('复数后面的其它编号也各自成为引用', () => {

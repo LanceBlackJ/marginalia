@@ -6,9 +6,11 @@ from fastapi.responses import Response
 
 from ..context import AppContext
 from ..library import repo
+from .. import reader
 from ..parsing.layout import clean_caption_text
 from ..parsing.render import RenderError, region_kind, render_clip, render_svg
 from ..util import ApiError
+from ..vision import groups
 from .deps import get_ctx
 
 router = APIRouter(prefix="/papers", tags=["structure"])
@@ -39,10 +41,18 @@ def list_figures(paper_id: str, page: int | None = Query(default=None, ge=1), ki
             sql += " AND f.kind = ?"
             args.append(kind)
         rows = conn.execute(sql + " ORDER BY f.page, f.y0, f.x0", args).fetchall()
+    # 结构接口与视觉接口共享同一套逻辑图/子图坐标；避免 PDF 定位路径仍只拿到整图。
+    panel_by_id = {
+        member_id: g.get("panels", [])
+        for g in groups.figure_groups(ctx, paper_id)
+        if g["kind"] == "figure"
+        for member_id in g["member_ids"]
+    }
     return {"items": [
         {"id": r["id"], "page": r["page"], "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]], "kind": r["kind"],
          "label": r["label"], "caption_ord": r["caption_ord"],
-         "caption": clean_caption_text(r["caption"] or "") if r["caption"] else r["caption"], "inner_text": r["inner_text"]}
+         "caption": clean_caption_text(r["caption"] or "") if r["caption"] else r["caption"], "inner_text": r["inner_text"],
+         "panels": panel_by_id.get(r["id"], [])}
         for r in rows
     ]}
 
@@ -51,6 +61,7 @@ def list_figures(paper_id: str, page: int | None = Query(default=None, ge=1), ki
 def list_equations(paper_id: str, page: int | None = Query(default=None, ge=1), ctx: AppContext = Depends(get_ctx)):
     """显示公式区域：{id,page,bbox,number,text,passage_ord}。text 来自 PDF 文字层，数学字体可能乱码，
     需要精确内容时请渲染区域截图交给视觉模型。"""
+    bad_ids, _bad_ords = reader.legacy_non_formula_equations(ctx, paper_id)
     with ctx.db.session() as conn:
         repo.get_row(conn, paper_id)
         sql = "SELECT * FROM equations WHERE paper_id = ?"
@@ -62,7 +73,7 @@ def list_equations(paper_id: str, page: int | None = Query(default=None, ge=1), 
     return {"items": [
         {"id": r["id"], "page": r["page"], "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]], "number": r["number"],
          "text": r["text"], "passage_ord": r["passage_ord"]}
-        for r in rows
+        for r in rows if r["id"] not in bad_ids
     ]}
 
 

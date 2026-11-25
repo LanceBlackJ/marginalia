@@ -171,7 +171,7 @@ def pending(app: AppContext, paper_id: str) -> int:
 
 
 def enqueue(app: AppContext, paper_id: str) -> str | None:
-    """有候选就创建后台任务；缓存里已有结果的先直接写回（不调用模型）。没有要问模型的返回 None。"""
+    """有候选就创建后台任务；已有同类任务时直接复用它。缓存里已有结果的先直接写回。"""
     cands = _candidates(app, paper_id)
     if not cands:
         return None
@@ -183,6 +183,12 @@ def enqueue(app: AppContext, paper_id: str) -> str | None:
     if not any(_needs_work(cache.get(c["key"]), ready) for c in cands):
         return None
     with app.db.session() as conn:
+        active = conn.execute(
+            "SELECT id FROM jobs WHERE paper_id = ? AND type = ? AND status IN ('pending','running') LIMIT 1",
+            (paper_id, JOB_TYPE),
+        ).fetchone()
+        if active:
+            return active["id"]
         title = conn.execute("SELECT title FROM papers WHERE id = ?", (paper_id,)).fetchone()["title"]
     return app.jobs.submit(JOB_TYPE, f"识别行内公式：{title[:40]}", {"paper_id": paper_id}, paper_id)
 

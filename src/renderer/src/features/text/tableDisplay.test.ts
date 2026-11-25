@@ -10,18 +10,15 @@ const item = (over: Partial<TableAnalysisItem> = {}): TableAnalysisItem => ({
 })
 
 describe('table display mode', () => {
-  it('keeps a clean text-layer table structured', () => {
-    expect(tablePrefersImage(item({ source: 'text' }))).toBe(false)
-  })
-
-  it('defaults visual and figure-embedded tables to the original image', () => {
+  it('defaults every table to the original image', () => {
+    expect(tablePrefersImage(item({ source: 'text' }))).toBe(true)
+    expect(tablePrefersImage(item({ source: 'layout' }))).toBe(true)
     expect(tablePrefersImage(item({ source: 'vision' }))).toBe(true)
     expect(tablePrefersImage(item({ kind: 'figure_data', source: 'layout' }))).toBe(true)
   })
 
-  it('keeps a usable layout table structured even when coordinate confidence is low', () => {
-    expect(tablePrefersImage(item({ data: { ...item().data!, layout: { confidence: 0.72, blocks: 1 } } }))).toBe(false)
-    expect(tableDisplayReason(item({ data: { ...item().data!, layout: { confidence: 0.72, blocks: 1 } } }))).toContain('建议对照原图')
+  it('explains that structured output remains available as a secondary view', () => {
+    expect(tableDisplayReason(item({ data: { ...item().data!, layout: { confidence: 0.72, blocks: 1 } } }))).toContain('默认显示表格原图')
   })
 
   it('falls back to the image when a structured result is unusable', () => {

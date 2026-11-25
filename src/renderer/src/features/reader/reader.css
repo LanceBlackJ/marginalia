@@ -193,6 +193,29 @@
 .pd-page-text .textLayer ::selection {
   background: color-mix(in srgb, var(--text) 20%, transparent);
 }
+.pd-page-links-host {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+.pd-page-links {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.pd-page-link {
+  position: absolute;
+  display: block;
+  pointer-events: auto;
+  cursor: pointer;
+  background: transparent;
+  border-radius: 2px;
+}
+.pd-page-link:hover {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  outline: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
 .pd-page-error {
   position: absolute;
   inset: 0;
@@ -1182,6 +1205,13 @@ kbd {
 }
 .pd-smart-mini th {
   border-bottom: 1px solid var(--text);
+}
+.pd-smart-table-image {
+  display: block;
+  width: 100%;
+  max-height: 190px;
+  object-fit: contain;
+  background: var(--bg-2);
 }
 
 /* ---------- 右侧面板：统一的区块规范（标题 + 1px 线；最重要的区块用 2px 黑线） ---------- */

@@ -3,6 +3,8 @@ import { pdfjs, type PDFDocumentProxy } from './pdfjs'
 import type { Annotation, BBox, HighlightColor } from '@/lib/types'
 import type { PageSize } from './layout'
 import { PageSmartLayer } from './PageSmartLayer'
+import { openExternal } from '@/lib/native'
+import { useReaderStore } from '../readerStore'
 
 export interface SearchOverlay {
   bbox: BBox
@@ -74,9 +76,79 @@ function isCancel(err: unknown): boolean {
   return typeof err === 'object' && err !== null && 'name' in err && (err as { name: string }).name === 'RenderingCancelledException'
 }
 
+type PdfLinkAnnotation = {
+  subtype?: string
+  rect?: number[]
+  url?: string | null
+  unsafeUrl?: string | null
+  dest?: string | unknown[] | null
+  contents?: string | null
+}
+
+/**
+ * pdf.js 的 TextLayer 只负责选择文字，不会自动把 PDF 的 Link annotation 画出来。
+ * 这里单独铺一层透明链接：外部链接交给系统浏览器，内部 GoTo 链接跳到目标页。
+ * 不把链接写进解析文本，避免正文中的链接和 PDF 原始链接互相污染。
+ */
+async function renderPdfLinks(
+  doc: PDFDocumentProxy,
+  page: Awaited<ReturnType<PDFDocumentProxy['getPage']>>,
+  viewport: ReturnType<Awaited<ReturnType<PDFDocumentProxy['getPage']>>['getViewport']>,
+  host: HTMLDivElement,
+  isCancelled: () => boolean
+): Promise<void> {
+  const annotations = (await page.getAnnotations({ intent: 'display' })) as PdfLinkAnnotation[]
+  if (isCancelled()) return
+  const layer = document.createElement('div')
+  layer.className = 'pd-page-links'
+  for (const annotation of annotations) {
+    if (annotation.subtype !== 'Link' || !annotation.rect || annotation.rect.length < 4) continue
+    const p0 = viewport.convertToViewportPoint(annotation.rect[0], annotation.rect[1])
+    const p1 = viewport.convertToViewportPoint(annotation.rect[2], annotation.rect[3])
+    const rect = [p0[0], p0[1], p1[0], p1[1]]
+    const left = Math.min(rect[0], rect[2])
+    const top = Math.min(rect[1], rect[3])
+    const width = Math.abs(rect[2] - rect[0])
+    const height = Math.abs(rect[3] - rect[1])
+    if (!(width > 0 && height > 0)) continue
+    const url = annotation.url || annotation.unsafeUrl || null
+    const link = document.createElement('a')
+    link.className = 'pd-page-link'
+    link.style.left = `${left}px`
+    link.style.top = `${top}px`
+    link.style.width = `${width}px`
+    link.style.height = `${height}px`
+    link.title = annotation.contents || (url ? '打开链接' : '跳转到 PDF 内部位置')
+    link.href = url || '#'
+    link.rel = 'noreferrer noopener'
+    link.target = '_blank'
+    link.setAttribute('aria-label', link.title)
+    link.addEventListener('click', (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (url) {
+        void openExternal(url).catch(() => undefined)
+        return
+      }
+      const destination = annotation.dest
+      if (destination == null) return
+      void (async () => {
+        const dest = Array.isArray(destination) ? destination : await doc.getDestination(destination)
+        const ref = dest?.[0]
+        if (ref == null) return
+        const pageIndex = typeof ref === 'number' ? ref : await doc.getPageIndex(ref as never)
+        if (!isCancelled()) useReaderStore.getState().jumpToPage(pageIndex + 1)
+      })().catch(() => undefined)
+    })
+    layer.append(link)
+  }
+  if (!isCancelled()) host.replaceChildren(layer)
+}
+
 export const PageView = memo(function PageView({ doc, pageNumber, size, scale, annotations, searchHits, flash, spots, smart }: PageViewProps) {
   const canvasHost = useRef<HTMLDivElement>(null)
   const textHost = useRef<HTMLDivElement>(null)
+  const linkHost = useRef<HTMLDivElement>(null)
   const [renderScale, setRenderScale] = useState(scale)
   const [error, setError] = useState<string | null>(null)
   const scaleRef = useRef(scale)
@@ -94,6 +166,7 @@ export const PageView = memo(function PageView({ doc, pageNumber, size, scale, a
     let renderTask: { cancel: () => void } | null = null
     let textLayer: { cancel: () => void } | null = null
     textHost.current?.replaceChildren()
+    linkHost.current?.replaceChildren()
 
     void (async () => {
       try {
@@ -128,6 +201,8 @@ export const PageView = memo(function PageView({ doc, pageNumber, size, scale, a
         await tl.render()
         if (cancelled) return
         textHost.current?.replaceChildren(layer)
+        const links = linkHost.current
+        if (links) await renderPdfLinks(doc, page, viewport, links, () => cancelled)
       } catch (err) {
         if (!cancelled && !isCancel(err)) setError(err instanceof Error ? err.message : String(err))
       }
@@ -161,6 +236,7 @@ export const PageView = memo(function PageView({ doc, pageNumber, size, scale, a
         {flash && <div key={flash.key} className="pd-flash" style={boxStyle(flash.bbox, scale)} />}
       </div>
       <div className="pd-page-text" ref={textHost} />
+      <div className="pd-page-links-host" ref={linkHost} aria-label="PDF 链接" />
       {smart !== false && <PageSmartLayer page={pageNumber} scale={scale} />}
       {error && <div className="pd-page-error">第 {pageNumber} 页渲染失败：{error}</div>}
     </div>

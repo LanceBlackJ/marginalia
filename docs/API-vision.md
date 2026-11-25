@@ -38,7 +38,7 @@ SSE：`stage` → `latex`（转写结果）→ `meta` → `delta*` → `done{car
 ## 图表
 
 ### `GET /papers/{id}/vision/figures`
-逻辑图列表（解析器切碎的子图已按图注归并）：`{items:[{id, member_ids[], page, bbox, kind: figure|table, label, caption_ord, caption, analysis_status, analysis_kind, job_id}]}`。
+逻辑图列表（解析器切碎的子图已按图注归并）：`{items:[{id, member_ids[], page, bbox, kind: figure|table, label, caption_ord, caption, panels:[{label, bbox}], analysis_status, analysis_kind, job_id}]}`。`panels` 只在能从图内 `(a)`、`(b)`、`(c)` 等文字坐标可靠推断时返回；正文引用 `Fig. 2a` 会使用对应子图框，整图引用仍使用 `bbox`。
 
 ### `GET /papers/{id}/vision/status`
 已有的公式转写与图表分析状态。

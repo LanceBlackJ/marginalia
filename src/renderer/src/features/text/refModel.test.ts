@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { CitationMarker, RefItem, RefResolution } from '@/lib/types.references'
-import { bibtex, expandNumbers, inferAuthorYearMarkers, matchLabel, placePopover, plainCitation, refHeadline, splitByMarkers, splitCjkSup, splitLooseBrackets, splitSegmentsByMarkers, splitSupDigits } from './refModel'
+import { bibtex, expandNumbers, inferAuthorYearMarkers, matchLabel, mergeParaRefs, placePopover, plainCitation, refHeadline, splitByMarkers, splitCjkSup, splitLooseBrackets, splitSegmentsByMarkers, splitSupDigits, type ParaRefs } from './refModel'
 
 const ref = (over: Partial<RefItem> = {}): RefItem => ({
   index: 1, ord: 5, page: 7, ords: [5], raw: '1. Rivera, A. & Chen, L. Cascade failure in layered networks. Phys. Rev. E 80, 41 (2009).',
@@ -75,6 +75,31 @@ describe('splitByMarkers', () => {
       ['2023a; Wu et al., 2023)', [10, 15, 30]]
     ])
     expect(pieces?.map((p) => p.text).join('')).toBe(text)
+  })
+})
+
+describe('mergeParaRefs', () => {
+  it('shifts marker coordinates when a displayed paragraph spans multiple extracted parts', () => {
+    const first = 'Intro (Hong et al., 2023; Li et al., 2023a; Wu et al., 2023). These systems demon-'
+    const second = 'strated potential in coding (Hong et al., 2023), scientific discovery (Ghafarollahi & Buehler, 2024).'
+    const firstCitation = '(Hong et al., 2023; Li et al., 2023a; Wu et al., 2023)'
+    const secondHong = 'Hong et al., 2023'
+    const secondGhafarollahi = 'Ghafarollahi & Buehler, 2024'
+    const map = new Map<number, ParaRefs>([
+      [2, { sup: new Set(), text: [{ kind: 'authoryear', text: firstCitation, start: first.indexOf(firstCitation), end: first.indexOf(firstCitation) + firstCitation.length, refs: [10, 15, 30] }] }],
+      [3, { sup: new Set(), text: [
+        { kind: 'authoryear', text: secondHong, start: second.indexOf(secondHong), end: second.indexOf(secondHong) + secondHong.length, refs: [10] },
+        { kind: 'authoryear', text: secondGhafarollahi, start: second.indexOf(secondGhafarollahi), end: second.indexOf(secondGhafarollahi) + secondGhafarollahi.length, refs: [8] }
+      ] }]
+    ])
+    const refs = mergeParaRefs([2, 3], map, [first.length, second.length])
+    expect(refs).not.toBeNull()
+    const pieces = splitByMarkers(`${first} ${second}`, refs?.text ?? [])
+    expect(pieces.filter((piece) => piece.refs).map((piece) => [piece.text, piece.refs])).toEqual([
+      [firstCitation, [10, 15, 30]],
+      [secondHong, [10]],
+      [secondGhafarollahi, [8]]
+    ])
   })
 })
 

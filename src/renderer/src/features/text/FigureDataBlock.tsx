@@ -87,7 +87,9 @@ interface Props {
  * 不再是一堆数字堆在正文里。每块（并排的子图）一张表，默认显示前几行，可展开、可复制，可对照原图。
  */
 export function FigureDataBlock({ paperId, t, running, onRetry }: Props) {
-  const [showImg, setShowImg] = useState(false)
+  // 图中还原出来的数据表同样默认显示原图，避免子图内的多行表头、合并
+  // 单元格或排版信息在结构化重建时被误改；识别结果仍可主动切换查看。
+  const [showImg, setShowImg] = useState(true)
   const { url } = useBlobUrl(showImg ? () => textApi.tableVector(paperId, t.caption_ord) : null, [paperId, t.caption_ord, showImg])
   const blocks: Block[] = t.status === 'ready' ? (t.data?.blocks ?? []) : []
   const ords = t.body_ords.join(' ')
@@ -113,16 +115,24 @@ export function FigureDataBlock({ paperId, t, running, onRetry }: Props) {
       <summary>
         {t.label} 图中数据 · {blocks.length} 张表
       </summary>
-      <p className="pd-tp-note">这些数字是从 PDF 文字层按位置还原出来的，不是原文段落；请对照原图确认。</p>
-      {blocks.map((b, i) => (
-        <DataTable key={i} block={b} label={t.label} />
-      ))}
+      {showImg ? (
+        <>
+          <p className="pd-tp-note">默认显示原图；图中数据的结构化结果仅用于复制或检索，请以原图为准。</p>
+          {url ? <ZoomImage src={url} alt={`${t.label} 数据区原图`} className="pd-tp-figimg" /> : <Skeleton height={120} />}
+        </>
+      ) : (
+        <>
+          <p className="pd-tp-note">这些数字是从 PDF 文字层按位置还原出来的，不是原文段落；请对照原图确认。</p>
+          {blocks.map((b, i) => (
+            <DataTable key={i} block={b} label={t.label} />
+          ))}
+        </>
+      )}
       <div className="pd-fd-actions">
         <button type="button" className="pd-fd-act" onClick={() => setShowImg((v) => !v)} aria-expanded={showImg}>
-          {showImg ? '收起原图' : '对照原图'}
+          {showImg ? '查看识别结果' : '查看原图'}
         </button>
       </div>
-      {showImg && (url ? <ZoomImage src={url} alt={`${t.label} 数据区原图`} className="pd-tp-figimg" /> : <Skeleton height={120} />)}
     </details>
   )
 }

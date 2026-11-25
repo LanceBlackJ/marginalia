@@ -30,6 +30,117 @@ class Region:
         return self.x0 - pad <= x <= self.x1 + pad and self.y0 - pad <= y <= self.y1 + pad
 
 
+def merge_visual_fragments(regions: list[Region], page_h: float) -> list[Region]:
+    """合并同一张图被 PDF 绘图对象切成的上下碎片。
+
+    图例、坐标轴和分面图经常不是一个绘图对象：一个区域可能只有图例，
+    另一个区域才是曲线，第三个区域是下面的子图。若不先合并，阅读器会
+    把它们当成多张没有题注的图，正文也会被错误切断。只对非表格、水平
+    对齐且垂直间距很小的碎片合并，避免把相邻的两个表或两栏图误吞进来。
+    """
+    pending = [Region(r.x0, r.y0, r.x1, r.y1, r.kind, r.table) for r in regions]
+    changed = True
+    while changed:
+        changed = False
+        for i, a in enumerate(pending):
+            if a.table:
+                continue
+            for j in range(i + 1, len(pending)):
+                b = pending[j]
+                if b.table:
+                    continue
+                aw, bw = max(1.0, a.x1 - a.x0), max(1.0, b.x1 - b.x0)
+                x_overlap = max(0.0, min(a.x1, b.x1) - max(a.x0, b.x0))
+                vertical_gap = max(0.0, max(a.y0, b.y0) - min(a.y1, b.y1))
+                aligned_x = x_overlap >= 0.45 * min(aw, bw)
+                close_vertical = vertical_gap <= max(32.0, 0.04 * page_h)
+                # 横向并排对象通常是两张各自有题注的图（尤其是双栏论文）。
+                # 这里只合并同一水平带上下相邻的碎片；真正的多子图若是
+                # 一个绘图对象，前面的绘图聚类已经会保留为同一区域。
+                if not (aligned_x and close_vertical):
+                    continue
+                a.x0, a.y0, a.x1, a.y1 = min(a.x0, b.x0), min(a.y0, b.y0), max(a.x1, b.x1), max(a.y1, b.y1)
+                if a.kind == "algorithm" or b.kind == "algorithm":
+                    a.kind = "algorithm"
+                else:
+                    a.kind = "image" if a.kind == b.kind == "image" else "vector"
+                pending.pop(j)
+                changed = True
+                break
+            if changed:
+                break
+    return pending
+
+
+_ALGORITHM_CAPTION_RE = re.compile(
+    r"^\s*(?:algorithm|算法)\s+(?:\d+|[IVXLCDM]+)\s*[:：.]", re.I
+)
+_ALGORITHM_STEP_RE = re.compile(r"(?:^|\n)\s*\d+\s*[:：]" )
+
+
+def _algorithm_regions(page: pymupdf.Page, drawings: list, native_w: float, native_h: float) -> list[Region]:
+    """Detect boxed pseudocode as one visual entity.
+
+    Many IEEE-style PDFs store an algorithm as ordinary text plus three horizontal
+    rules.  Treating each line as prose causes the algorithm to be mixed with the
+    next paragraph, while treating it as an ordinary figure loses the algorithm
+    from the document structure.  This detector deliberately requires an explicit
+    ``Algorithm N``/``算法 N`` caption and several numbered steps, so normal prose
+    mentioning an algorithm is not hidden.
+    """
+    try:
+        blocks = [b for b in page.get_text("blocks") if len(b) >= 7 and b[6] == 0 and b[4].strip()]
+    except Exception:  # noqa: BLE001
+        return []
+    if not blocks:
+        return []
+    rules = _rule_rows(drawings, native_w)
+    out: list[Region] = []
+    for cap in blocks:
+        cap_text = cap[4].strip()
+        if not _ALGORITHM_CAPTION_RE.match(cap_text):
+            continue
+        cx0, cy0, cx1, cy1 = map(float, cap[:4])
+        cap_width = max(1.0, cx1 - cx0)
+        # The algorithm body is in the same column and starts below the caption.
+        # Keep the search bounded so a later section containing numbered prose is
+        # never pulled into the algorithm image.
+        body_blocks = [
+            b for b in blocks
+            if b is not cap and b[1] >= cy1 - 2 and b[1] <= cy1 + 360
+            and min(float(b[2]), cx1 + 12) - max(float(b[0]), cx0 - 12) >= 0.35 * min(cap_width, max(1.0, b[2] - b[0]))
+        ]
+        step_blocks = [b for b in body_blocks if _ALGORITHM_STEP_RE.search(b[4])]
+        step_count = sum(len(_ALGORITHM_STEP_RE.findall(b[4])) for b in step_blocks)
+        notation = any(re.search(r"(?i)\b(?:notation|require|ensure|input|output)\s*:", b[4]) for b in body_blocks[:4])
+        if step_count < 3 or (step_count < 4 and not notation):
+            continue
+        last_body = max(step_blocks, key=lambda b: float(b[3]))
+        body_x0 = min(float(b[0]) for b in [cap, *body_blocks[:1], *step_blocks])
+        body_x1 = max(float(b[2]) for b in [cap, *body_blocks[:1], *step_blocks])
+        left = min(cx0, body_x0)
+        right = max(cx1, body_x1)
+        aligned_rules = [
+            r for r in rules
+            if r[2] - r[1] >= 0.35 * native_w
+            and min(r[2], right + 18) - max(r[1], left - 18) >= 0.55 * min(right - left, r[2] - r[1])
+        ]
+        before = [r for r in aligned_rules if cy0 - 6 <= r[0] <= cy1 + 4]
+        top = min(before, key=lambda r: abs(r[0] - cy0)) if before else None
+        after_body = [r for r in aligned_rules if r[0] >= float(last_body[3]) - 2 and r[0] <= float(last_body[3]) + 24]
+        bottom = min(after_body, key=lambda r: abs(r[0] - float(last_body[3]))) if after_body else None
+        x0 = min(left, top[1] if top else left)
+        x1 = max(right, top[2] if top else right)
+        if bottom:
+            x0, x1 = min(x0, bottom[1]), max(x1, bottom[2])
+        y0 = (top[0] - 2) if top else (cy0 - 2)
+        y1 = (bottom[0] + 2) if bottom else (float(last_body[3]) + 4)
+        if y1 - y0 < 40 or (x1 - x0) * (y1 - y0) < 0.008 * native_w * native_h:
+            continue
+        out.append(Region(x0, y0, x1, y1, "algorithm"))
+    return out
+
+
 def text_panel_boxes(page: pymupdf.Page, native_w: float, native_h: float) -> list[tuple[float, float, float, float]]:
     """找出页面上用填充矩形承载的文本框，并返回其坐标。
 
@@ -87,6 +198,12 @@ def detect_regions(page: pymupdf.Page, native_w: float, native_h: float) -> list
         drawings = page.get_drawings()
     except Exception:  # noqa: BLE001  个别损坏页面的绘图流无法解析
         drawings = []
+    # 伪代码框通常只有横线，没有足够多的矢量图元进入普通聚类；先单独
+    # 识别它，避免算法步骤与右栏/下一段正文拼成一个“图内文字”块。
+    try:
+        regions.extend(_algorithm_regions(page, drawings, native_w, native_h))
+    except Exception:  # noqa: BLE001  算法框检测失败不应影响普通图表解析
+        pass
     rects = []
     for d in drawings:
         r = d.get("rect")
@@ -132,11 +249,12 @@ def detect_regions(page: pymupdf.Page, native_w: float, native_h: float) -> list
         thin = h < 0.04 * native_h or w < 0.04 * native_w
         if not band and not thin and r.area >= 0.008 * page_area and w >= 30 and h >= 30:
             out.append(r)
-    return out
+    return split_regions_by_caption_columns(out, page, native_w, native_h)
 
 
-TABLE_CAPTION_RE = re.compile(r"^\s*(?:Table|TABLE|表)\s*[A-Z]?\d+")
-ANY_CAPTION_RE = re.compile(r"^\s*(?:Table|TABLE|表|Fig\.|Figure|FIGURE|图)\s*[A-Z]?\d+")
+_TABLE_NO = r"(?:[A-Z]?\d+(?:\.\d+)*[A-Za-z]?|[IVXLCDM]+(?:\.\d+)*)"
+TABLE_CAPTION_RE = re.compile(rf"^\s*(?:Table|TABLE|表)\s*{_TABLE_NO}", re.I)
+ANY_CAPTION_RE = re.compile(rf"^\s*(?:Table|TABLE|表|Fig\.|Figure|FIGURE|图)\s*{_TABLE_NO}", re.I)
 
 
 def _rule_rows(drawings: list, native_w: float) -> list[tuple[float, float, float]]:
@@ -157,9 +275,12 @@ def _rule_rows(drawings: list, native_w: float) -> list[tuple[float, float, floa
                 runs[-1][1] = max(runs[-1][1], x1)
             else:
                 runs.append([x0, x1])
-        x0, x1 = max(runs, key=lambda r: r[1] - r[0])
-        if x1 - x0 >= 0.3 * native_w:
-            rows.append((float(y), x0, x1))
+        # 同一 y 上可以同时存在双栏表格的两条独立横线；不能只保留最长的
+        # 一条，否则右栏（或左栏）表格会永远缺失。每个连续横线段单独保留，
+        # 后续按表题中心选择所属栏。
+        for x0, x1 in runs:
+            if x1 - x0 >= 0.3 * native_w:
+                rows.append((float(y), x0, x1))
     return sorted(rows)
 
 
@@ -178,11 +299,33 @@ def _rule_tables(page: pymupdf.Page, drawings: list, native_w: float) -> list[Re
     for i, (cy0, cy1, cx0, cx1, is_table) in enumerate(caps):
         if not is_table:
             continue
-        top = next((r for r in rules if cy1 - 3 <= r[0] <= cy1 + 30 and min(r[2], cx1 + 400) - max(r[1], cx0) > 20), None)
+        cap_center = (cx0 + cx1) / 2
+        # 表题可能很窄（例如“TABLE I”只占一行），但同一页另一栏也可能
+        # 在相同 y 坐标有另一个表题。优先要求表题中心落在横线范围内，避免
+        # 把右栏的表线当成左栏的表头线；保留重叠回退以支持偏左/偏右排版。
+        nearby = [
+            r for r in rules
+            if cy1 - 3 <= r[0] <= cy1 + 30
+            and min(r[2], cx1 + 400) - max(r[1], cx0) > 20
+        ]
+        top = next((r for r in nearby if r[1] - 2 <= cap_center <= r[2] + 2), None)
+        if top is None:
+            top = nearby[0] if nearby else None
         if top is None:
             continue
-        limit = caps[i + 1][0] if i + 1 < len(caps) else float("inf")
         width = top[2] - top[1]
+        column_center = (top[1] + top[2]) / 2
+        # 不能用“下一个全局 caption”作为边界：双栏论文中两个表题常在
+        # 同一行，左表会因此得到一个已经过去的 limit。只找后续、且位于
+        # 同一栏的 caption；没有则由页脚过滤和横线宽度约束自然结束。
+        limit = float("inf")
+        for next_cy0, _next_cy1, next_cx0, next_cx1, _ in caps[i + 1:]:
+            if next_cy0 <= cy1:
+                continue
+            next_center = (next_cx0 + next_cx1) / 2
+            if abs(next_center - column_center) <= 0.62 * width:
+                limit = next_cy0
+                break
         same = [r for r in rules if top[0] <= r[0] < limit and min(r[2], top[2]) - max(r[1], top[1]) >= 0.6 * width
                 and 0.7 * width <= (r[2] - r[1]) <= 1.35 * width]  # 表线和表头线宽度相近，整页宽的页脚线不是表尾线
         if len(same) < 2:
@@ -231,8 +374,20 @@ def _text_tables(page: pymupdf.Page, native_w: float, native_h: float) -> list[R
     out: list[Region] = []
     page_area = max(1.0, native_w * native_h)
     for cap in captions:
-        above = [b for b in blocks if b is not cap and b[3] <= cap[1] + 1]
-        below = [b for b in blocks if b is not cap and b[1] >= cap[3] - 1]
+        # 表格和图常常上下或左右紧邻。只看垂直距离会把另一栏的坐标轴、
+        # 图例和表后正文带进来；先按题注所在的横向版面筛掉其它栏，才能
+        # 在“表格题注在表格下方”的版式中稳定找到真正的表体。
+        def same_table_column(b: tuple) -> bool:
+            overlap = min(float(b[2]), float(cap[2])) - max(float(b[0]), float(cap[0]))
+            if overlap <= 0:
+                return False
+            return overlap >= 0.55 * min(
+                max(1.0, float(b[2]) - float(b[0])),
+                max(1.0, float(cap[2]) - float(cap[0])),
+            )
+
+        above = [b for b in blocks if b is not cap and b[3] <= cap[1] + 1 and same_table_column(b)]
+        below = [b for b in blocks if b is not cap and b[1] >= cap[3] - 1 and same_table_column(b)]
         if not above and not below:
             continue
         # 表题经常会在表格另一侧再折出一块续行（例如题目第一行在表下、
@@ -304,6 +459,115 @@ def _text_tables(page: pymupdf.Page, native_w: float, native_h: float) -> list[R
             continue
         out.append(Region(x0, y0, x1, y1, "vector", table=True))
     return out
+
+
+def split_regions_by_caption_columns(regions: list[Region], page: pymupdf.Page,
+                                     native_w: float, native_h: float) -> list[Region]:
+    """按同页的独立题注把被错误合并的横向区域拆开。
+
+    PDF 经常把左右相邻的表和图写成一个连续的矢量绘图区。单靠绘图对象
+    的连通性无法知道它们是两个对象，但题注是版面中最可靠的语义边界：
+    两个横向分开的 ``Table/Figure`` 题注对应两个实体，就把原区域按题注
+    之间的空隙切开。没有两个独立题注、没有足够横向跨度或不是宽区域时不
+    做任何修改，因此不会把一个带 (a)/(b) 子图的普通图拆开。
+    """
+    if not regions:
+        return []
+    try:
+        blocks = [b for b in page.get_text("blocks") if len(b) >= 7 and b[6] == 0 and b[4].strip()]
+    except Exception:  # noqa: BLE001
+        return regions
+    captions = []
+    for b in blocks:
+        text = b[4].strip()
+        if not ANY_CAPTION_RE.match(text):
+            continue
+        captions.append((float(b[0]), float(b[1]), float(b[2]), float(b[3]),
+                         bool(TABLE_CAPTION_RE.match(text))))
+    if len(captions) < 2:
+        return regions
+
+    page_area = max(1.0, native_w * native_h)
+
+    def trim_caption_edge(region: Region) -> Region:
+        """不要把紧贴视觉对象下沿的题注第一行截进原图。"""
+        candidates = [c for c in captions
+                      if c[1] >= region.y1 - 30.0 and c[1] <= region.y1 + 30.0
+                      and min(c[2], region.x1) - max(c[0], region.x0) >=
+                      0.35 * min(max(1.0, c[2] - c[0]), max(1.0, region.x1 - region.x0))]
+        if not candidates:
+            return region
+        bottom = min(c[1] for c in candidates) - 2.0
+        if bottom <= region.y0 + 30.0:
+            return region
+        return Region(region.x0, region.y0, region.x1, min(region.y1, bottom), region.kind, region.table)
+
+    result: list[Region] = []
+    for region in regions:
+        width = region.x1 - region.x0
+        # 双栏论文的正文宽度通常约为页面的 0.64~0.68；左右并排的
+        # “表+图”区域因此可能只有约 65% 页面宽度，不能把阈值设成
+        # 通栏宽度才允许切分。
+        if width < 0.60 * native_w or region.area < 0.008 * page_area:
+            result.append(trim_caption_edge(region))
+            continue
+        near = [c for c in captions
+                if c[1] <= region.y1 + 120 and c[3] >= region.y0 - 40
+                and min(c[2], region.x1) - max(c[0], region.x0) > 0]
+        if len(near) < 2:
+            result.append(trim_caption_edge(region))
+            continue
+
+        # 同一题注折成多行时各行会有明显横向重叠；真正左右并排的题注
+        # 通常只在栏沟处相邻。用“重叠或几乎没有空隙”聚合同一题注。
+        near.sort(key=lambda c: (c[0], c[1]))
+        groups: list[list[tuple[float, float, float, float, bool]]] = []
+        for cap in near:
+            if not groups:
+                groups.append([cap])
+                continue
+            prev = groups[-1]
+            gx0, gx1 = min(x[0] for x in prev), max(x[2] for x in prev)
+            overlap = min(gx1, cap[2]) - max(gx0, cap[0])
+            gap = cap[0] - gx1 if cap[0] >= gx1 else gx0 - cap[2] if cap[2] <= gx0 else 0
+            if overlap >= 0.25 * min(max(1.0, gx1 - gx0), max(1.0, cap[2] - cap[0])) or gap <= 4.0:
+                prev.append(cap)
+            else:
+                groups.append([cap])
+        if len(groups) < 2:
+            result.append(trim_caption_edge(region))
+            continue
+        spans = [(min(c[0] for c in g), max(c[2] for c in g), any(c[4] for c in g)) for g in groups]
+        centers = [(a + b) / 2 for a, b, _ in spans]
+        if max(centers) - min(centers) < 0.32 * width:
+            result.append(trim_caption_edge(region))
+            continue
+
+        # 只保留真正位于区域内部/边缘的题注组；页上其它栏的题注不能
+        # 触发切割。左右边界按题注之间的中点切开，避免吃掉对象边缘。
+        spans = [s for s in spans if s[1] > region.x0 and s[0] < region.x1]
+        if len(spans) < 2:
+            result.append(trim_caption_edge(region))
+            continue
+        bounds = [region.x0]
+        for left, right in zip(spans, spans[1:]):
+            bounds.append(max(region.x0, min(region.x1, (left[1] + right[0]) / 2)))
+        bounds.append(region.x1)
+        pieces: list[Region] = []
+        for idx, span in enumerate(spans):
+            x0, x1 = bounds[idx], bounds[idx + 1]
+            if x1 - x0 < 0.16 * native_w:
+                pieces = []
+                break
+            # 切分后的类型由各自题注决定。原区域可能已经因为重叠合并
+            # 被标成 table，不能把这个标记继承给右侧的 Figure。
+            pieces.append(Region(x0, region.y0, x1, region.y1, region.kind,
+                                 table=span[2]))
+        if pieces:
+            result.extend(trim_caption_edge(piece) for piece in pieces)
+        else:
+            result.append(trim_caption_edge(region))
+    return result
 
 
 def _cluster(rects: list[tuple[float, float, float, float]], w: float, h: float) -> list[Region]:

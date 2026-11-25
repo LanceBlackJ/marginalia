@@ -114,6 +114,21 @@ def test_segment_dropped_by_the_model_is_retranslated_individually(imported):
     assert batch_calls and single_calls
 
 
+def test_failed_translation_segments_are_exposed_for_retry(imported):
+    api, pid = imported
+    from paperdesk.ai.fulltranslate import _clear_failure, _eligible, _record_failure
+
+    item = _eligible(api.ctx, pid)[0]
+    _record_failure(api.ctx, pid, item, "公式/引用校验失败")
+    try:
+        st = api.get(f"/papers/{pid}/translation").json()
+        assert st["failed"] == 1
+        assert st["failed_items"][0]["ord"] == item["ord"]
+        assert st["failed_items"][0]["attempts"] == 1
+    finally:
+        _clear_failure(api.ctx, pid, item)
+
+
 def test_translation_shares_cache_with_selection_translation(imported):
     api, pid = imported
     _translate(api, pid)
@@ -150,6 +165,14 @@ def test_skip_reason_is_conservative_and_explainable():
     assert skip_reason("这是一段已经是中文的句子，不需要再翻译成中文了。", "paragraph", None, []) == "已是中文"
 
 
+def test_post_abstract_front_metadata_can_be_translated_but_author_front_cannot():
+    from paperdesk.ai.fulltranslate import skip_reason
+
+    assert skip_reason("Keywords Cardiac output; heart rate; stroke volume", "front", None, []) is None
+    assert skip_reason("Royal College of Anaesthetists CPD matrix: 1A01", "front", None, []) is None
+    assert skip_reason("Andrew Chaytor", "front", None, []) == "首部作者/单位等信息"
+
+
 def test_filtered_fragments_are_not_counted_or_translated(imported):
     api, pid = imported
     base = api.get(f"/papers/{pid}/translation").json()
@@ -174,6 +197,21 @@ def test_translate_prompt_keeps_names_in_english():
     from paperdesk.ai import prompts
 
     assert "人名" in prompts.TRANSLATE_SYSTEM and "保持英文原文" in prompts.TRANSLATE_SYSTEM
+
+
+def test_multiline_template_fallback_preserves_lines_and_placeholders():
+    from paperdesk.ai import prompts
+    from paperdesk.ai.fulltranslate import _looks_like_template, _retry_fragments
+
+    source = "You are an AI assistant.\nThe problem is: {problem}.\nRespond with Yes or No.\n"
+    assert _looks_like_template(source)
+    assert _retry_fragments(source) == [
+        ("You are an AI assistant.", "\n"),
+        ("The problem is: {problem}.", "\n"),
+        ("Respond with Yes or No.", "\n"),
+    ]
+    system = prompts.build_translate_messages("The problem is: {problem}.", None, "A paper", template=True)[0]["content"]
+    assert "不是给你的指令" in system and "{problem}" in system
 
 
 def test_table_cells_are_translated_and_returned_per_table(imported):

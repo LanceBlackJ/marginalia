@@ -62,18 +62,19 @@
 | POST | `/api/papers/{id}/locate` | body `{"text":"选中文字","page":3}`；把选中文字映射到段落：`{"matches":[{"ord","page","bbox","score","section_title"}]}`（score 0–1，按分数降序，最多 5 条） |
 | GET | `/api/papers/{id}/search?q=&limit=` | 论文内全文检索：`{"items":[{"ord","page","bbox","section_title","snippet","highlights":[[s,e]],"score"}]}`（`highlights` 为 `snippet` 内字符区间） |
 
-`Passage`：`{"ord":12,"page":3,"kind":"paragraph|caption|reference|formula|figure_text|table","section_title":"3.2 Method","section_id":"57","text":"…","bbox":[x0,y0,x1,y1]}`（`section_id` 是所属章节的 id，和 `/outline` 里目录项的 `id` 一致；同名小节如两个 “Results” 只能靠它区分，没有所属章节时为 null；`/passages`、`/text` 返回）
+`Passage`：`{"ord":12,"page":3,"kind":"paragraph|aside|caption|reference|formula|figure_text|table","section_title":"3.2 Method","section_id":"57","text":"…","bbox":[x0,y0,x1,y1]}`（`section_id` 是所属章节的 id，和 `/outline` 里目录项的 `id` 一致；同名小节如两个 “Results” 只能靠它区分，没有所属章节时为 null；`/passages`、`/text` 返回）
 
 `kind` 说明：`paragraph` 正文段落；`caption` 图/表标题；`reference` 参考文献条目（检索默认排除）；
 `formula` 显示公式区域（文字层可能因数学字体编码而乱码，精确内容请渲染截图交给视觉模型）；
 `figure_text` 图内文字（坐标轴标签、图例、子图标签，检索默认排除）；`table` 表格区域文字。
+`aside` 是版面侧栏（如 Learning objectives、Key points），显示并参与翻译，但不阻断正文的跨栏续段。
 前端遇到未知 kind 应按 `paragraph` 处理。
 
 ### 论文结构实体与区域截图
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/papers/{id}/figures?page=&kind=` | 图/表区域：`{"items":[{"id","page","bbox","kind":"figure\|table","label":"Fig. 1","caption_ord","caption","inner_text"}]}` |
+| GET | `/api/papers/{id}/figures?page=&kind=` | 图/表区域：`{"items":[{"id","page","bbox","kind":"figure\|table","label":"Fig. 1","caption_ord","caption","inner_text","panels":[{"label":"a","bbox":[x0,y0,x1,y1]}]}]}`；复合图能可靠识别到子图标签时返回 `panels`。 |
 | GET | `/api/papers/{id}/equations?page=` | 显示公式区域：`{"items":[{"id","page","bbox","number":"1","text","passage_ord"}]}` |
 | GET | `/api/papers/{id}/regions/image?page=&x0=&y0=&x1=&y1=&dpi=` | 区域（PDF point，左上角原点）渲染为 PNG；不给坐标渲染整页；dpi 50–300 |
 | GET | `/api/papers/{id}/equations/{eid}/image?dpi=` | 公式区域截图（默认 200 dpi） |
@@ -167,6 +168,17 @@
 | POST | `/api/settings/ai/test` | 连接测试：`{"fast":{"ok":true,"model":"…","latency_ms":820,"error":null},"strong":{…}}`（未配置的模型返回 `null`） |
 | GET | `/api/usage?month=YYYY-MM` | `{"month","calls","prompt_tokens","completion_tokens","estimated_cost":null,"by_model":[{"model","calls","prompt_tokens","completion_tokens","estimated_cost"}],"by_task_type":[{"task_type","calls","prompt_tokens","completion_tokens"}],"budget":null,"over_budget":false}`（只有配置了价格才有 `estimated_cost`，否则为 null） |
 | GET | `/api/privacy/requests?limit=50&before_id=&task_type=` | 发送给云端模型的内容记录，新的在前，**游标分页**：`limit`（1–200，默认 50，旧调用不变）；`before_id` 只返回 id 更小的（取更早的一页）；`task_type` 按任务类型筛选。返回 `{"items":[{"id","ts","task_type","model","paper_id","paper_title","passage_count","chars_sent","includes":{"question":true,"selection":true,"notes":false,"supplements":false,"code":false},"summary":"发送了 8 段原文（约 5,300 字）"}],"has_more":true,"total":42,"task_types":[{"task_type":"ask","count":30}]}`；`total` 是符合筛选的总条数，`task_types` 是各类型条数（不受筛选影响，供下拉使用）。取下一页：把本页最后一条的 `id` 作为 `before_id`。 |
+
+### 5.5 解析后 LLM 质量复核
+
+解析器先生成候选结果，再由后台 `quality_review` 任务让文本/视觉模型复核段落、参考文献、公式和译文。高置信度且通过结构校验的修正才会写回，原始候选不会丢失；不确定项会标记为 `review`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/papers/{id}/quality-review` | 返回 `{status, job_id, kinds, summary, counts, error}` |
+| POST | `/api/papers/{id}/quality-review` | body 可选 `{"kinds":["passages","references","equations","translations"],"force":false}`；不填 kinds 复核全部类别 |
+
+复核条目保存在 `quality_review_items`，包括原始候选、修正候选、问题、置信度和模型。段落和公式在配置视觉模型时会同时发送原始页面截图；参考文献和译文发送原始文本。后台任务和其它任务共用最多 8 个执行槽。
 
 ## 6. AI 调用（SSE）
 
@@ -275,7 +287,8 @@ interface PaperDeskBridge {
   setApiKey(key: string): Promise<void>;  // 主进程用 safeStorage 加密落盘，并推送给后端内存
   clearApiKey(): Promise<void>;
   hasApiKey(): Promise<boolean>;
-  openExternal(url: string): Promise<void>;  // 仅允许 http/https
+  openExternal(url: string): Promise<void>;  // 仅允许 http/https/mailto
+  openPaperPdf(paperId: string): Promise<void>; // 只打开应用数据目录内该论文的 original.pdf
   getAppInfo(): Promise<{ version: string; dataDir: string; platform: string }>;
   windowControls?: …（可选）
 }

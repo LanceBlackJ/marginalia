@@ -8,9 +8,31 @@ def test_authors_side_by_side_on_one_line_are_paired():
     assert M.guess_authors(["Tomas Mikolov Kai Chen"]) == ["Tomas Mikolov", "Kai Chen"]
 
 
+def test_two_author_rows_keep_middle_initials_and_do_not_drop_second_row():
+    assert M.guess_authors([
+        "Jason Wei Xuezhi Wang Dale Schuurmans Maarten Bosma",
+        "Brian Ichter Fei Xia Ed H. Chi Quoc V. Le Denny Zhou",
+        "Google Research, Brain Team",
+    ]) == [
+        "Jason Wei", "Xuezhi Wang", "Dale Schuurmans", "Maarten Bosma",
+        "Brian Ichter", "Fei Xia", "Ed H. Chi", "Quoc V. Le", "Denny Zhou",
+    ]
+
+
 def test_author_row_followed_by_affiliations_on_the_same_line():
     row = "Gao Huang∗ Zhuang Liu∗ Laurens van der Maaten Cornell University Tsinghua University Facebook AI Research"
     assert M.guess_authors([row, "Kilian Q. Weinberger"]) == ["Gao Huang", "Zhuang Liu", "Laurens van der Maaten", "Kilian Q. Weinberger"]
+
+
+def test_numbered_affiliation_suffix_is_not_treated_as_authors():
+    row = (
+        "Iman Mirzadeh1 Keivan Alizadeh1 Hooman Shahrokhi2∗ Oncel Tuzel1 "
+        "Samy Bengio1 Mehrdad Farajtabar1† 1Apple 2Washington State University"
+    )
+    assert M.guess_authors([row]) == [
+        "Iman Mirzadeh", "Keivan Alizadeh", "Hooman Shahrokhi",
+        "Oncel Tuzel", "Samy Bengio", "Mehrdad Farajtabar",
+    ]
 
 
 def test_author_grid_block_takes_the_first_line_as_the_name():
@@ -20,6 +42,9 @@ def test_author_grid_block_takes_the_first_line_as_the_name():
 def test_non_names_and_marker_symbols_are_dropped():
     assert M.split_authors("Open Access") == []
     assert M.split_authors("Ethan Perez⋆, Aleksandra Piktus") == ["Ethan Perez", "Aleksandra Piktus"]
+    assert M.split_authors("Canada. PMLR") == []
+    assert M.guess_authors(["Shaokun Zhang, Ming Yin", "Canada. PMLR"]) == ["Shaokun Zhang", "Ming Yin"]
+    assert M.clean_author_list(["Shaokun Zhang", "Canada. PMLR", "jane@example.com"]) == ["Shaokun Zhang"]
 
 
 def test_long_comma_separated_name_list_is_names_not_an_abstract():

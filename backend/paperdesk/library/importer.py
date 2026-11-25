@@ -163,7 +163,7 @@ def import_pdf_file(
     from . import layout_boxes  # 局部导入：layout_boxes 依赖解析模块，避免循环
 
     say(f"解析 {src.name} …")
-    from ..parsing.parse_best import parse_with_mineru
+    from ..parsing.parse_best import _restore_section_prefixes, parse_with_mineru
 
     try:
         parsed = parse_with_mineru(src, say)  # MinerU 本地服务可用就用它（自带版面/公式/表格识别）；否则 None，走规则解析
@@ -174,7 +174,7 @@ def import_pdf_file(
     else:
         model_boxes = layout_boxes.detect(app, src, say)  # 本地版面模型框出的表格/图/公式（没有模型或失败就是 {}，走纯规则）
         try:
-            parsed = parse_pdf(src, model_boxes=model_boxes)
+            parsed = _restore_section_prefixes(parse_pdf(src, model_boxes=model_boxes), src)
         except PdfError as exc:
             return ImportOutcome("failed", message=str(exc))
 
@@ -342,11 +342,17 @@ def _store_parsed(conn, paper_id: str, parsed: ParsedDoc) -> None:
             "INSERT INTO equations(paper_id, page, x0, y0, x1, y1, number, text, passage_ord) VALUES (?,?,?,?,?,?,?,?,?)",
             (paper_id, e.page, *e.bbox, e.number, e.text, e.passage_ord),
         )
-        if e.latex:  # 解析器（MinerU）已给出 LaTeX：直接当作公式识别结果缓存，不必再调视觉模型
+        # 文字层里极少数结构明确的序列公式可以无损还原；先落本地结果，
+        # 即使视觉模型尚未配置也不会让这种公式永远停在“等待识别”。
+        local_latex = e.latex
+        if not local_latex:
+            from ..vision.formula import local_latex_from_text
+            local_latex = local_latex_from_text(e.text, e.number)
+        if local_latex:  # MinerU 或本地安全语法已给出 LaTeX，不必再调视觉模型
             conn.execute(
                 "INSERT OR REPLACE INTO equation_latex(equation_id, paper_id, latex, confidence, status, warnings_json, error, model, created_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
-                (cur.lastrowid, paper_id, e.latex, "high", "ok", "[]", None, "mineru", utcnow()),
+                (cur.lastrowid, paper_id, local_latex, "high", "ok", "[]", None, "mineru" if e.latex else "local-structured-parser", utcnow()),
             )
     conn.execute("UPDATE papers SET parser_version = ? WHERE id = ?", (PARSER_VERSION, paper_id))
 

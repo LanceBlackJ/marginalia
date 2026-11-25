@@ -1,7 +1,7 @@
 """阅读页的段落和译文要能互相核对“是不是同一版”：重新解析之后段落序号整体变了，旧版段落配新版译文会整体错位。"""
 from types import SimpleNamespace
 
-from paperdesk.parsing.reflow import _continues
+from paperdesk.parsing.reflow import _continues, _merge_visual_continuations
 
 
 def test_text_and_translation_carry_the_same_revision_until_passages_change(imported):
@@ -29,3 +29,23 @@ def test_split_paragraph_rejoins_across_column_even_when_the_next_word_is_capita
     assert not _continues(left, _p("Face community, thereby enhancing.", 10, (57, 660, 300, 700)))  # 同一栏往下：新段落
     assert not _continues(_p(long + " models.", 10, (57, 530, 300, 640)), _p("Face community, x.", 10, (333, 86, 540, 110)))  # 上一段已收尾
     assert not _continues(_p("Short heading", 10, (57, 530, 300, 540)), _p("Face community, x.", 10, (333, 86, 540, 110)))  # 上一段太短
+
+
+def test_visual_reflow_merges_paragraphs_around_figure_text():
+    first = _p("The result is described in the benchmark,", 5, (108, 320, 298, 334))
+    noise = _p("Legend labels 0 20 40", 5, (368, 72, 500, 116), "figure_text")
+    second = _p("2019). The next sentence continues below the floating figure.", 5, (108, 335, 504, 350))
+    passages = [first, noise, second]
+    _merge_visual_continuations(passages)
+    assert len(passages) == 2
+    assert passages[0].text == "The result is described in the benchmark, 2019). The next sentence continues below the floating figure."
+    assert passages[1].kind == "figure_text"
+
+
+def test_visual_reflow_merges_same_page_cross_column_continuation():
+    first = _p("NMPC enforces full", 2, (57, 700, 300, 744))
+    second = _p("system dynamics and state constraints.", 2, (333, 72, 540, 110))
+    passages = [first, second]
+    _merge_visual_continuations(passages)
+    assert len(passages) == 1
+    assert passages[0].text == "NMPC enforces full system dynamics and state constraints."

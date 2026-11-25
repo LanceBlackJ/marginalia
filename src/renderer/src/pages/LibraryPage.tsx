@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { BarChart3, Library, Download, FileText, FolderInput, FolderOpen, LayoutGrid, Link2, List, ListFilter, MoreHorizontal, Plus, Quote, RefreshCw, X } from 'lucide-react'
+import { BarChart3, Library, Download, FileText, FolderInput, FolderOpen, LayoutGrid, Link2, List, ListFilter, MoreHorizontal, Plus, Quote, RefreshCw, ScanSearch, X } from 'lucide-react'
 import { Button, Dialog, EmptyState, Field, IconButton, Input, Menu, Segmented, Select, Skeleton, TextArea, toast } from '@/components/ui'
 import { api, errorMessage } from '@/lib/api'
 import { libraryApi } from '@/lib/api.library'
@@ -566,6 +566,17 @@ export function LibraryPage() {
           </div>
           <div className="pd-lib-head-actions">
             <ImportMenuButton />
+            {!reviewMode && list.items.some((p) => canReparse(p)) && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<ScanSearch size={15} />}
+                title="检查当前 Explorer 列表中的论文解析结果"
+                onClick={() => setReparseIds(list.items.filter((p) => canReparse(p)).map((p) => p.id))}
+              >
+                解析检查
+              </Button>
+            )}
             <Menu
               align="end"
               trigger={({ toggle, open }) => (

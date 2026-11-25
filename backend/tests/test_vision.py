@@ -62,6 +62,8 @@ def test_clean_latex_variants():
     assert formula.clean_latex("$$ a^2 + b^2 = c^2 $$")[0] == "a^2 + b^2 = c^2"
     assert formula.clean_latex("\\[ x = 1 \\]")[0] == "x = 1"
     assert formula.clean_latex("\\begin{equation} y = 2 \\label{e1} \\end{equation}")[0] == "y = 2"
+    assert formula.normalize_equation_tag("x = 1 \\tag{1}", None) == "x = 1"
+    assert formula.normalize_equation_tag("x = 1 \\tag{999}", "23") == "x = 1 \\tag{23}"
 
 
 def test_clean_latex_flags_structural_problems():
@@ -815,6 +817,18 @@ def test_detect_tables_caption_below_and_in_text_mentions_ignored():
     found = T.detect_tables(ps)
     assert len(found) == 1 and found[0]["label"] == "Table 1" and found[0]["body_ords"] == [0, 1, 2]
     assert T.detect_tables([_tp(0, 1, "Table 1 shows the data.", 10), _tp(1, 1, "a b c", 30), _tp(2, 1, "d e f", 50)]) == []
+
+
+def test_figure_caption_mentions_do_not_create_a_table_from_the_mentioned_table():
+    """Figure 5 的题注提到 Appendix Table 6/7，但它本身不能变成表格。"""
+    from paperdesk.vision import table_batch as T
+
+    ps = [
+        _tp(0, 6, "Figure 5: Ablation study. Results for other datasets are given in Appendix Table 6 and Table 7.", 250, "caption"),
+        _tp(1, 6, "Variable compute only Standard prompting Equation only", 80, "figure_text"),
+        _tp(2, 6, "Variable compute only. Another intuition is that chain of thought allows more computation.", 80),
+    ]
+    assert T.detect_tables(ps) == []
 
 
 def test_parse_delimited_only_when_columns_are_consistent():

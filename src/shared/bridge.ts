@@ -44,6 +44,8 @@ export interface PaperDeskBridge {
   clearS2Key(): Promise<void>
   hasS2Key(): Promise<boolean>
   openExternal(url: string): Promise<void>
+  /** 在用户系统的默认 PDF 程序中打开 Marginalia 已保存的原始 PDF。 */
+  openPaperPdf(paperId: string): Promise<void>
   /** 打开内置的论文下载浏览器（可登录账号）；页面里点到的 PDF 会被截下来，通过 onPaperDownloaded 通知导入 */
   openPaperBrowser(url: string): Promise<void>
   onPaperDownloaded(cb: (d: PaperDownload) => void): () => void
@@ -65,6 +67,7 @@ export const IPC = {
   clearS2Key: 'paperdesk:s2key:clear',
   hasS2Key: 'paperdesk:s2key:has',
   openExternal: 'paperdesk:shell:open-external',
+  openPaperPdf: 'paperdesk:shell:open-paper-pdf',
   openPaperBrowser: 'paperdesk:paper-browser:open',
   paperDownloaded: 'paperdesk:paper-browser:downloaded',
   appInfo: 'paperdesk:app:info'

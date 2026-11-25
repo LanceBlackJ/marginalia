@@ -110,6 +110,24 @@ def test_caption_without_punctuation_is_detected_only_for_caption_kind():
     assert detect_tables([para, *rows]) == []
 
 
+def test_roman_table_caption_is_detected_and_existing_table_region_wins():
+    """IEEE 常用 TABLE I/II；已有 table 区域时不能把题注后的正文吞进表体。"""
+    from paperdesk.vision import table_batch as TB
+
+    def p(ord_, kind, text, bbox):
+        return {"ord": ord_, "page": 6, "kind": kind, "text": text, "bbox": bbox}
+
+    cap = p(10, "caption", "TABLE II PLANNING PERFORMANCE UNDER DIFFERENT CORRIDORS", (330, 60, 520, 82))
+    body = p(11, "figure_text", "Scenario | Method | Flight time (s) | Avg. speed (m/s)\nSparse | Global | 7.11 | 3.24", (306, 91, 552, 193))
+    after = p(12, "paragraph", "The following paragraph discusses the results in detail.", (306, 500, 552, 560))
+    entity = {"page": 6, "bbox": (306, 91, 552, 193), "kind": "table", "label": "TABLE II", "caption_ord": 10}
+
+    detected = TB.detect_tables([cap, body, after])
+    assert detected and detected[0]["label"] == "Table II"
+    fallback = TB._entity_tables([cap, body, after], [entity])
+    assert fallback[0]["body_ords"] == [11] and after["ord"] not in fallback[0]["body_ords"]
+
+
 def test_figure_region_touching_its_caption_is_not_matched_to_a_farther_table(tmp_path):
     """图区域下沿和自己的图注顶边几乎重合（差零点几个点）时，仍要关联到这个图注，而不是更远的表题。"""
     import pymupdf

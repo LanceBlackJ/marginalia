@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { TextItem } from '@/lib/api.text'
-import { buildVocab, cleanDisplay, dehyphenate, joinParts, parseCaption, splitCitations, splitFirstSentence, splitTag, stripBroken, tidySpaces } from './textClean'
+import { buildVocab, cleanDisplay, dehyphenate, joinParts, parseCaption, splitCitations, splitFirstSentence, splitTag, stripBroken, tidySpaces, tidyTranslation } from './textClean'
 
 const para = (ord: number, text: string): TextItem => ({ ord, page: 1, kind: 'paragraph', section_title: null, text, bbox: [0, 0, 1, 1] })
 
@@ -39,6 +39,20 @@ describe('stripBroken and tidySpaces', () => {
 
   it('cleanDisplay chains the three steps', () => {
     expect(cleanDisplay('the connectiv-  ity ( ANC ) �.')).toBe('the connectivity (ANC).')
+  })
+
+  it('cleans translation boundary spaces but keeps spaces inside English phrases', () => {
+    expect(tidyTranslation('大量 研究使用 LLMs 评估 （ Hong et al., 2023 ） 。 这是 a_{t} 公式。'))
+      .toBe('大量研究使用LLMs评估（Hong et al., 2023）。这是a_{t}公式。')
+  })
+})
+
+describe('inline list bullets', () => {
+  it('splits a list item that was merged into the preceding paragraph', async () => {
+    const { splitBulletText } = await import('./textClean')
+    expect(splitBulletText('A completed sentence. • next item.')).toEqual(['A completed sentence.', '• next item.'])
+    expect(splitBulletText('• first item. • second item.')).toEqual(['• first item.', '• second item.'])
+    expect(splitBulletText('a · b is ordinary prose')).toEqual(['a · b is ordinary prose'])
   })
 })
 
@@ -105,6 +119,7 @@ describe('joinParts', () => {
     expect(joinParts(['a b', 'c d', 'e'])).toBe('a b c d e')
     expect(joinParts(['only'])).toBe('only')
   })
+
 })
 
 describe('splitTag', () => {

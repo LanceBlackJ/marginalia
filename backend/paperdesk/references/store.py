@@ -84,8 +84,8 @@ def get_reference(app: AppContext, paper_id: str, index: int) -> dict:
 
 def _all_passages(app: AppContext, paper_id: str) -> list[dict]:
     with app.db.session() as conn:
-        rows = conn.execute("SELECT ord, page, kind, text, x0, y0, x1, y1 FROM passages WHERE paper_id = ? ORDER BY ord", (paper_id,)).fetchall()
-    return [{"ord": r["ord"], "page": r["page"], "kind": r["kind"], "text": r["text"], "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]]} for r in rows]
+        rows = conn.execute("SELECT ord, page, kind, text, x0, y0, x1, y1, math_json FROM passages WHERE paper_id = ? ORDER BY ord", (paper_id,)).fetchall()
+    return [{"ord": r["ord"], "page": r["page"], "kind": r["kind"], "text": r["text"], "math": loads(r["math_json"], []) if r["math_json"] else [], "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]]} for r in rows]
 
 
 _LINK_CACHE: dict[tuple[str, str], list[dict]] = {}  # 读 PDF 的链接要几百毫秒：同一篇、同一份参考文献解析结果只算一次

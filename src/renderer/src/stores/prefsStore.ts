@@ -39,7 +39,6 @@ export interface Prefs {
   splitRatio: number // 左栏占比 0.3–0.7
   splitSwap: boolean // 交换左右
   syncScroll: boolean // 两栏同步滚动
-  hoverTranslate: boolean // PDF 上悬停段落显示译文气泡
   smartLayer: boolean // PDF 上的公式/图/表角标与页边标记
   cropMargins: boolean // PDF 裁掉左右白边（按正文宽度适应）
   // ---- 自动行为 ----
@@ -77,7 +76,6 @@ export const DEFAULTS: Prefs = {
   splitRatio: 0.5,
   splitSwap: false,
   syncScroll: true,
-  hoverTranslate: true,
   smartLayer: true,
   cropMargins: false,
   autoReparse: true,
@@ -127,7 +125,6 @@ export function sanitizePrefs(raw: (Partial<Prefs> & { readFont?: unknown }) | n
     splitRatio: clamp(Number(v.splitRatio) || DEFAULTS.splitRatio, 0.3, 0.7),
     splitSwap: v.splitSwap === true,
     syncScroll: v.syncScroll !== false,
-    hoverTranslate: v.hoverTranslate !== false,
     autoReparse: v.autoReparse !== false,
     autoTranslateWorks: v.autoTranslateWorks !== false,
     autoTranslatePaper: v.autoTranslatePaper !== false,

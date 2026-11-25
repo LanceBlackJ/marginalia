@@ -80,12 +80,72 @@ def _norm(s: str) -> str:
     return re.sub(r"[^\w\-]", "", s).lower()
 
 
-def detect_markers(text: str, valid: set[int], ay: dict[tuple[str, int, str], list[int]], vocab: Counter, lenient: bool = False) -> list[dict]:
+def math_spans(text: str, runs: list[dict] | None) -> list[tuple[int, int]]:
+    """Return source-text spans that belong to inline math.
+
+    Numeric citation syntax such as ``[1]`` is also common inside formulas
+    (``[0, 1]`` is the classic interval example).  Citation detection must
+    use the parser's already-recorded math runs as a protection mask instead
+    of guessing from the brackets alone.
+    """
+    protected: list[tuple[int, int]] = []
+    for run in runs or []:
+        src = str(run.get("src") or "")
+        if not src:
+            continue
+        # The stored source text is normally exact.  The whitespace-tolerant
+        # fallback covers PDF text layers which differ only around operators.
+        pattern = re.escape(src).replace(r"\ ", r"\s*")
+        try:
+            matches = re.finditer(pattern, text)
+        except re.error:
+            matches = ()
+        for m in matches:
+            protected.append((m.start(), m.end()))
+    protected.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in protected:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _in_math(start: int, end: int, spans: list[tuple[int, int]]) -> bool:
+    return any(start >= a and end <= b for a, b in spans)
+
+
+def _looks_like_math_interval(text: str, start: int, end: int) -> bool:
+    """Catch interval bounds split out of an incomplete inline-math run.
+
+    Some PDF extractors record ``∀α ∈`` and ``[0, 1]`` as separate runs.
+    The bracket still belongs to the formula even though its stored math run
+    does not cover it.  A valid numeric citation never uses zero as a paper
+    number, so require zero plus a nearby mathematical relation before
+    masking it.
+    """
+    value = text[start:end]
+    if "0" not in value:
+        return False
+    left = text[max(0, start - 36):start]
+    right = text[end:min(len(text), end + 12)]
+    return bool(re.search(r"(?:∈|∋|×|→|←|=|≤|≥|\+|−|/|\\)\s*$", left) or re.match(r"\s*(?:×|→|←|=|≤|≥|\+|−|/)", right))
+
+
+def detect_markers(
+    text: str,
+    valid: set[int],
+    ay: dict[tuple[str, int, str], list[int]],
+    vocab: Counter,
+    lenient: bool = False,
+    math_ranges: list[tuple[int, int]] | None = None,
+) -> list[dict]:
     """返回段落里的引用标记 [{kind, text, start, end, refs}]，按位置排序、互不重叠。"""
     found: list[dict] = []
 
     def add(kind: str, start: int, end: int, refs: list[int]) -> None:
-        if refs:
+        if refs and not _in_math(start, end, math_ranges or []) and not (kind == "bracket" and _looks_like_math_interval(text, start, end)):
             found.append({"kind": kind, "text": text[start:end], "start": start, "end": end, "refs": refs})
 
     for m in _BRACKET.finditer(text):
@@ -164,7 +224,14 @@ def detect_all(passages: list[dict], entries: list[dict], style: str) -> list[di
         for p in passages:
             if p["kind"] not in ("paragraph", "caption"):
                 continue
-            marks = detect_markers(p["text"], valid if style in ("numeric", "unknown") else set(), ay, vocab, lenient)
+            marks = detect_markers(
+                p["text"],
+                valid if style in ("numeric", "unknown") else set(),
+                ay,
+                vocab,
+                lenient,
+                math_spans(p["text"], p.get("math")),
+            )
             if marks:
                 out.append({"ord": p["ord"], "markers": marks})
         return out

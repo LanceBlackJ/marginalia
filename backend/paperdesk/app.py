@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
+from .ai import quality_review as _quality_review_schema  # noqa: F401  注册质量复核表，必须早于数据库初始化
 from .api import ai as ai_api
 from .api import annotations, deps, imports, insight, jobs, papers, reviews as reviews_api, structure, system
 from .api import compare as compare_api
@@ -51,6 +52,7 @@ def _configure_jobs(ctx: AppContext, max_workers: int) -> JobManager:
     ctx.jobs = manager
     import_jobs.register(manager)
     ai_api.register_jobs(manager)
+    _quality_review_schema.register(manager)
     compare_api.register_jobs(manager)
     knowledge_api.register_jobs(manager)
     code_api.register_jobs(manager)

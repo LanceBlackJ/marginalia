@@ -34,6 +34,8 @@ const item = (over: Partial<TableAnalysisItem> = {}): TableAnalysisItem =>
 describe('图中数据表的版式', () => {
   it('子表标题在表格上方，表格放在占满栏宽的外层里，数值列的表头与数据同向右对齐', () => {
     const { container } = render(<FigureDataBlock paperId="p" t={item()} running={false} onRetry={() => undefined} />)
+    expect(screen.getByRole('button', { name: '查看识别结果' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '查看识别结果' }))
     const title = container.querySelector('.pd-fd-title') as HTMLElement
     const wrap = container.querySelector('.pd-fd-wrap') as HTMLElement
     expect(title.textContent).toBe('CN – node-random-weighted')
@@ -50,6 +52,7 @@ describe('图中数据表的版式', () => {
 
   it('默认只显示前 5 行，操作行靠左并写“展开 10 行”，展开后变成“收起”', () => {
     const { container } = render(<FigureDataBlock paperId="p" t={item()} running={false} onRetry={() => undefined} />)
+    fireEvent.click(screen.getByRole('button', { name: '查看识别结果' }))
     expect(container.querySelectorAll('tbody tr')).toHaveLength(5)
     const actions = container.querySelector('.pd-fd-actions') as HTMLElement
     expect(actions).toBeTruthy()
@@ -69,6 +72,7 @@ describe('图中数据表的版式', () => {
     const t = item()
     ;(t.data as unknown as { blocks: Array<{ rows: string[][] }> }).blocks[0].rows = rows.slice(0, 3)
     render(<FigureDataBlock paperId="p" t={t} running={false} onRetry={() => undefined} />)
+    fireEvent.click(screen.getByRole('button', { name: '查看识别结果' }))
     expect(screen.queryByRole('button', { name: /展开/ })).toBeNull()
   })
 })

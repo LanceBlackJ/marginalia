@@ -33,6 +33,8 @@ interface JobResult {
 export interface ReparseOptions {
   /** 每篇完成（成功）后调用：刷新列表 / 重新载入阅读器 */
   onDone?: (paperId: string) => void
+  /** 每篇结束后调用；ok=false 时旧解析仍然保留。 */
+  onFinished?: (paperId: string, ok: boolean) => void
   force?: boolean
 }
 
@@ -58,10 +60,12 @@ export async function reparsePapers(ids: string[], opts: ReparseOptions = {}): P
   let ok = 0
   let last: { id: string; stats?: ReparseStats } | null = null
   for (const id of ids) {
+    let okForPaper = false
     try {
       const { job_id } = await api.papers.reparse(id, opts.force ?? false)
       const job = await waitJob(job_id)
       if (job.status === 'completed') {
+        okForPaper = true
         ok += 1
         const item = (job.result as JobResult | null)?.items?.find((i) => i.paper_id === id) ?? (job.result as JobResult | null)?.items?.[0]
         last = { id, stats: item?.stats }
@@ -79,6 +83,8 @@ export async function reparsePapers(ids: string[], opts: ReparseOptions = {}): P
       }
     } catch (err) {
       toast.error('重新解析失败', `${errorMessage(err)}，原有数据保持不变`)
+    } finally {
+      opts.onFinished?.(id, okForPaper)
     }
   }
   if (ok === 0) return

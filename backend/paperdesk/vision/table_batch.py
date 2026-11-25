@@ -38,13 +38,13 @@ CREATE TABLE IF NOT EXISTS table_analysis (
 """)
 
 JOB_TYPE = "tables_analysis"
-CAPTION_RE = re.compile(r"^\s*((?:Supplementary |Extended Data )?)(?:Table|TABLE)\s+([A-Z]?\d+(?:\.\d+)*[A-Za-z]?)\s*[:.|]")
-CAPTION_ANY_RE = re.compile(r"(?<![A-Za-z])((?:Supplementary |Extended Data )?)(?:Table|TABLE)\s+([A-Z]?\d+(?:\.\d+)*[A-Za-z]?)\s*[:.|]")
+TABLE_NO = r"(?:[A-Z]?\d+(?:\.\d+)*[A-Za-z]?|[IVXLCDM]+(?:\.\d+)*)"
+CAPTION_RE = re.compile(rf"^\s*((?:Supplementary |Extended Data )?)(?:Table|TABLE)\s+({TABLE_NO})\s*[:.|]", re.I)
 # 有的期刊（Springer 等）的图注编号后面没有冒号或句点：“Table 2  Representative applications…”。
 # 这种写法只对解析阶段已经认定为图注（kind=caption）的段落放宽，正文里的 “Table 2 shows …” 不会被当成表题。
-CAPTION_LOOSE_RE = re.compile(r"^\s*((?:Supplementary |Extended Data )?)(?:Table|TABLE)\s+([A-Z]?\d+(?:\.\d+)*[A-Za-z]?)\s+\S")
-OTHER_CAPTION_LOOSE_RE = re.compile(r"^\s*(?:(?:Supplementary |Extended Data )?(?:Fig\.|Figure|FIGURE|Table|TABLE))\s+[A-Z]?\d+(?:\.\d+)*[A-Za-z]?\s+\S")
-OTHER_CAPTION_RE = re.compile(r"^\s*(?:(?:Supplementary |Extended Data )?(?:Fig\.|Figure|FIGURE|Table|TABLE))\s+[A-Z]?\d+(?:\.\d+)*[A-Za-z]?\s*[:.|]")
+CAPTION_LOOSE_RE = re.compile(rf"^\s*((?:Supplementary |Extended Data )?)(?:Table|TABLE)\s+({TABLE_NO})\s+\S", re.I)
+OTHER_CAPTION_LOOSE_RE = re.compile(rf"^\s*(?:(?:Supplementary |Extended Data )?(?:Fig\.|Figure|FIGURE|Table|TABLE))\s+{TABLE_NO}\s+\S", re.I)
+OTHER_CAPTION_RE = re.compile(rf"^\s*(?:(?:Supplementary |Extended Data )?(?:Fig\.|Figure|FIGURE|Table|TABLE))\s+{TABLE_NO}\s*[:.|]", re.I)
 BODY_KINDS = {"paragraph", "figure_text", "caption", "table"}
 MAX_BODY = 120
 MIN_ROWS = 2
@@ -92,7 +92,7 @@ def _enough(body: list[dict]) -> bool:
 
 GEO_GAP = 30.0  # 按位置找表体时，相邻两行之间最大的空隙（pt）
 # “Table A9 – continued from previous page”：续页的题注，常常和表头、表体连在同一个段落里
-CONT_CAPTION_RE = re.compile(r"^\s*((?:Supplementary |Extended Data )?)(?:Table|TABLE)\s+([A-Z]?\d+(?:\.\d+)*[A-Za-z]?)\s*[–—-]?\s*\(?(?:continued|cont\.?)")
+CONT_CAPTION_RE = re.compile(rf"^\s*((?:Supplementary |Extended Data )?)(?:Table|TABLE)\s+({TABLE_NO})\s*[–—-]?\s*\(?(?:continued|cont\.?)", re.I)
 CONT_RE = re.compile(r"\((?:continued|cont\.?|续)\)|[,，]?\s*(?:continued|续表)(?![A-Za-z])", re.I)
 
 
@@ -161,15 +161,8 @@ def detect_tables(passages: list[dict]) -> list[dict]:
     后一页要么有“Table N (continued)”这样的图注，要么紧接上一页表尾、没有图注，直接接着排。"""
     out: list[dict] = []
     for i, p in enumerate(passages):
-        m = CAPTION_RE.match(p["text"]) if p["kind"] in ("paragraph", "caption") else None
-        if not m and p["kind"] == "caption":
-            m = CAPTION_ANY_RE.search(p["text"])
-        if not m and p["kind"] == "caption":
-            m = CAPTION_LOOSE_RE.match(p["text"])
-        cont_only = False
-        if not m and p["kind"] in ("paragraph", "caption"):
-            m = CONT_CAPTION_RE.match(p["text"])
-            cont_only = m is not None
+        m = _table_caption_match(p)
+        cont_only = bool(m and CONT_CAPTION_RE.match(str(p.get("text") or "")))
         if not m:
             continue
         cx0, cy0, cx1, cy1 = p["bbox"]
@@ -524,13 +517,72 @@ def _figures(app: AppContext, paper_id: str) -> list[dict]:
              "caption_ord": r["caption_ord"]} for r in rows]
 
 
+def _entity_tables(passages: list[dict], figures: list[dict]) -> list[dict]:
+    """把解析阶段已经确认的 table 区域接入表格任务。\n\n    解析器有时能从横线、矢量文字或 MinerU 结构先得到独立的 table 区域，
+    但表格任务自己的标题正则可能暂时没有认出该标题（最常见的是 ``TABLE I``
+    这种罗马数字编号）。这时不能因为标题正则漏掉，就让表格永远只显示成普通标题。
+    这里仅使用已有的 table 实体和其 caption_ord，不猜测正文里的 “Table 2 shows”。
+    """
+    by_ord = {p["ord"]: p for p in passages}
+    out: list[dict] = []
+    for f in figures:
+        if f.get("kind") != "table" or f.get("caption_ord") is None:
+            continue
+        cap = by_ord.get(f["caption_ord"])
+        if cap is None or cap["kind"] not in ("caption", "paragraph"):
+            continue
+        x0, y0, x1, y1 = f["bbox"]
+        body = [
+            p for p in passages
+            if p["page"] == f["page"] and p["ord"] != f["caption_ord"]
+            and p["kind"] in BODY_KINDS
+            and x0 - 2 <= (p["bbox"][0] + p["bbox"][2]) / 2 <= x1 + 2
+            and y0 - 2 <= (p["bbox"][1] + p["bbox"][3]) / 2 <= y1 + 2
+        ]
+        body.sort(key=lambda p: (p["bbox"][1], p["bbox"][0], p["ord"]))
+        out.append({
+            "caption_ord": f["caption_ord"], "label": f.get("label") or "Table",
+            "page": f["page"], "caption": cap["text"],
+            "body_ords": [p["ord"] for p in body], "bbox": f["bbox"],
+            "rows_text": [p["text"] for p in body], "caption_bbox": cap["bbox"], "parts": [],
+        })
+    return out
+
+
 FIGURE_DATA_AS_TABLE = False  # 图（Fig.）里的数据网格先不转成表格；只有图注明确写 Table 的才转。检测与重建代码保留，改成 True 即可恢复
+
+
+def _table_caption_match(p: dict) -> re.Match[str] | None:
+    """只把真正以 Table 开头的题注交给表格识别。
+
+    不能在任意题注正文里搜索 ``Table N``：例如
+    ``Figure 5 ... Appendix Table 6 and Table 7``，旧逻辑会把正文里的
+    Table 6 当成表格题注，然后把图左侧的正文和右侧图例吸进一个伪表格。
+    """
+    if p.get("kind") not in ("paragraph", "caption"):
+        return None
+    text = str(p.get("text") or "")
+    m = CAPTION_RE.match(text)
+    if m:
+        return m
+    if p.get("kind") == "caption":
+        m = CAPTION_LOOSE_RE.match(text)
+        if m:
+            return m
+    return CONT_CAPTION_RE.match(text)
 
 
 def tables_for(app: AppContext, paper_id: str) -> list[dict]:
     """带 “Table N:” 图注的表，按图注序号排序；FIGURE_DATA_AS_TABLE 打开时再加上图内的数据网格（kind=figure_data）。"""
     passages = _passages(app, paper_id)
     found = detect_tables(passages)
+    # 解析阶段已经确认的 table 区域比“从 caption 往后走几段”更可靠：表格题注
+    # 常在表格上方，而题注之后还可能紧接着表后说明/正文。只要存在实体，就用
+    # 实体的 bbox 和内部行替换同 caption_ord 的启发式结果，避免把正文也吞成表格。
+    entities = _entity_tables(passages, _figures(app, paper_id))
+    entity_by_ord = {t["caption_ord"]: t for t in entities}
+    found = [t for t in found if t["caption_ord"] not in entity_by_ord]
+    found.extend(entities)
     for t in found:
         t.setdefault("kind", "table")
     if FIGURE_DATA_AS_TABLE:
@@ -550,6 +602,7 @@ def status(app: AppContext, paper_id: str) -> dict:
     for t in found:
         r = saved.get(t["caption_ord"])
         st = r["status"] if r else "none"
+        data = None
         if st in ("pending", "running"):
             counts["running"] += 1
         elif st in counts:

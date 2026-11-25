@@ -6,6 +6,7 @@ import {
   blockText,
   boldRanges,
   mathRanges,
+  translatedMathRanges,
   applyMath,
   buildDoc,
   buildPlain,
@@ -87,6 +88,89 @@ describe('buildDoc', () => {
   it('does not render the parser placeholder section as a heading', () => {
     const doc = buildDoc([item(0, 1, 'paragraph', '正文'), item(1, 1, 'paragraph', '正文')], outline, { showNoise: false })
     expect(doc.blocks.map(label)).toEqual(['P:0', 'P:1'])
+  })
+
+  it('does not put a front-matter heading before a floating first-page figure', () => {
+    const frontOutline: OutlineItem[] = [
+      { id: 'front', title: '首部信息', level: 1, page: 1 },
+      { id: 'intro', title: 'Introduction', level: 1, page: 1 },
+    ]
+    const doc = buildDoc(
+      [item(0, 1, 'caption', '首部信息', 'Fig. 1. The proposed method.'), item(1, 1, 'paragraph', 'Introduction', 'Body text.')],
+      frontOutline,
+      { showNoise: false },
+    )
+    expect(doc.blocks.filter((b) => b.type === 'heading').map((b) => (b.type === 'heading' ? b.title : ''))).toEqual(['Introduction'])
+    expect(doc.blocks.some((b) => b.type === 'passage' && b.item.kind === 'caption')).toBe(true)
+  })
+
+  it('uses section order when floating captions have earlier database ordinals', () => {
+    const ordered: OutlineItem[] = [
+      { id: 'intro', title: '1. Introduction', level: 1, page: 1 },
+      { id: 'related', title: '2. Related Work', level: 1, page: 2 },
+    ]
+    const doc = buildDoc([
+      item(0, 2, 'caption', '2. Related Work', 'Table 1. Related work.'),
+      item(1, 1, 'paragraph', '1. Introduction', 'Introduction body.'),
+      item(2, 2, 'paragraph', '2. Related Work', 'Related work body.'),
+    ], ordered, { showNoise: false })
+    expect(doc.blocks.filter((b) => b.type === 'heading').map((b) => (b.type === 'heading' ? b.title : ''))).toEqual([
+      '1. Introduction',
+      '2. Related Work',
+    ])
+    expect(doc.blocks.filter((b) => b.type === 'passage').map((b) => (b.type === 'passage' ? b.item.text : ''))).toEqual([
+      'Introduction body.',
+      'Table 1. Related work.',
+      'Related work body.',
+    ])
+  })
+
+  it('keeps a figure beside the abstract from creating a duplicate Abstract heading', () => {
+    const ordered: OutlineItem[] = [
+      { id: 'abs', title: 'Abstract', level: 1, page: 1 },
+      { id: 'intro', title: '1. Introduction', level: 1, page: 1 },
+    ]
+    const doc = buildDoc([
+      item(0, 1, 'paragraph', 'Abstract', 'This is the abstract text.'),
+      item(1, 1, 'caption', 'Abstract', 'Figure 1. Overview.'),
+      item(2, 1, 'paragraph', '1. Introduction', 'This is the introduction.'),
+    ], ordered, { showNoise: false })
+    expect(doc.abstract.map((p) => p.text)).toEqual(['This is the abstract text.'])
+    expect(doc.blocks.filter((b) => b.type === 'heading').map((b) => (b.type === 'heading' ? b.title : ''))).toEqual(['1. Introduction'])
+    expect(doc.blocks.filter((b) => b.type === 'passage').map((b) => (b.type === 'passage' ? b.item.text : ''))).toEqual([
+      'Figure 1. Overview.',
+      'This is the introduction.',
+    ])
+  })
+
+  it('hides isolated formula scripts and restores a vector explanation before rendering', () => {
+    const formula = item(0, 1, 'formula', 'Introduction', 'p = R(s)(x), (1)')
+    const scripts = item(1, 1, 'paragraph', 'Introduction', '1 2 3 T')
+    const explanation = item(2, 1, 'paragraph', 'Introduction', 'where pk = [pk pk pk] , we minimise the first component.')
+    const doc = buildDoc([formula, scripts, explanation], [], { showNoise: false })
+    const parts = doc.blocks.filter((b) => b.type === 'passage').flatMap((b) => b.parts)
+    expect(parts.map((p) => p.ord)).toEqual([0, 2])
+    expect(parts.find((p) => p.ord === 2)?.text).toContain('p_k = [p_k^1 p_k^2 p_k^3]^T')
+    expect(doc.hidden).toBe(1)
+  })
+})
+
+describe('translatedMathRanges', () => {
+  it('keeps formulas when translation changes only formula whitespace', () => {
+    const source = 'denoted as Y = {y(0)r , . . . , y(rM)}.'
+    const target = '记为Y = {y(0)r,..., y(rM)}。'
+    const ranges = translatedMathRanges(source, target, [
+      { src: 'Y = {y(0)r , . . . , y(rM)}', tex: 'Y=\\{y_{r}^{(0)}, . . . , y_{r}^{(M)}\\}' },
+    ])
+    expect(ranges).toEqual([[2, target.length - 1, 'Y=\\{y_{r}^{(0)}, . . . , y_{r}^{(M)}\\}']])
+  })
+
+  it('hides legacy bracketed style markers and restores protected hard breaks', () => {
+    expect(stripTaggedFormat('前 ⟦PDB1⟧加粗⟦/PDB1⟧⟪PDNL⟫后')).toEqual({
+      text: '前 加粗\n后',
+      bold: [[2, 4]],
+      italic: []
+    })
   })
 })
 
@@ -196,6 +280,14 @@ describe('highlighting', () => {
 })
 
 describe('format and math mapping', () => {
+  it('renders a set formula whose PDF subscript order is preserved in src', () => {
+    const text = 'denoted as Y = {y(0)r , . . . , y(rM)}. For each trajectory y(ri).'
+    const src = 'Y = {y(0)r , . . . , y(rM)}'
+    const ranges = mathRanges(text, [{ src, tex: String.raw`Y=\{y_{r}^{(0)}, . . . , y_{r}^{(M)}\}` }])
+    expect(ranges).toHaveLength(1)
+    expect(text.slice(ranges[0][0], ranges[0][1])).toBe(src)
+  })
+
   it('keeps the longest overlapping formula and rejects serial numbers', () => {
     expect(mathRanges('replace a_{t} in item (3)', [
       { src: 'a', tex: 'a' },
@@ -210,6 +302,37 @@ describe('format and math mapping', () => {
       { src: 'at', tex: 'a_{t}' },
       { src: 't', tex: 't' }
     ])).toEqual([[23, 24, 't']])
+  })
+
+  it('does not turn the article a into a formula while keeping a real subscript', () => {
+    const text = 'the agent takes an action a_{t} at time t'
+    expect(mathRanges(text, [
+      { src: 'a', tex: 'a' },
+      { src: 'a_{t}', tex: 'a_{t}' },
+      { src: 'at', tex: 'a_{t}' },
+      { src: 't', tex: 't' }
+    ]).map(([a, b, tex]) => [text.slice(a, b), tex])).toEqual([
+      ['a_{t}', 'a_{t}'],
+      ['t', 't']
+    ])
+  })
+
+  it('keeps articles in the decisive-error sentence but preserves the action subscript', () => {
+    const text = 'We use a tuple (i, t) to denote a mistake in a trajectory, which means agent i is active at time t, and its action a_{t} is deemed a mistake.'
+    const ranges = mathRanges(text, [
+      { src: 'a', tex: 'a' },
+      { src: 'i', tex: 'i' },
+      { src: 't', tex: 't' },
+      { src: 'at', tex: 'a_{t}' },
+      { src: 'a_{t}', tex: 'a_{t}' }
+    ])
+    expect(ranges.map(([a, b, tex]) => [text.slice(a, b), tex])).toEqual([
+      ['i', 'i'],
+      ['t', 't'],
+      ['i', 'i'],
+      ['t', 't'],
+      ['a_{t}', 'a_{t}']
+    ])
   })
 
   it('finds formulas when PDF spacing changes and supports starred powers', () => {
@@ -234,6 +357,14 @@ describe('buildPlain', () => {
     expect(buildPlain(items, tr, 'both', { showNoise: false })).toContain('Hello\n你好')
     expect(buildPlain(items, tr, 'target', { showNoise: false })).toContain('你好')
     expect(buildPlain(items, tr, 'target', { showNoise: false })).toContain('World') // 没有译文的段落保留原文
+  })
+
+  it('does not export protected translation markers as visible text', () => {
+    const marked = new Map([[0, '⟦PDB1⟧加粗⟦/PDB1⟧⟪PDNL⟫下一行']])
+    const out = buildPlain(items, marked, 'target', { showNoise: false })
+    expect(out).toContain('加粗\n下一行')
+    expect(out).not.toContain('PDB1')
+    expect(out).not.toContain('PDNL')
   })
 })
 
@@ -329,6 +460,18 @@ describe('被栏尾/页尾切断的段落', () => {
   it('换了页同样接上；小写开头不管换没换栏都接', () => {
     expect(continuesAcrossPage(left, item(2, 11, 'paragraph', 'S', 'Face community, thereby', [57, 86, 300, 110]))).toBe(true)
     expect(continuesAcrossPage(left, item(2, 10, 'paragraph', 'S', 'and then the next step', [57, 660, 300, 700]))).toBe(true)
+  })
+
+  it('脚注块保持独立，并显示在前后正文之间的引用段落之后', () => {
+    const interruptedLeft = item(1, 10, 'paragraph', 'S', 'We compare three corridor construction approaches in random environments. The computation', [57, 530, 300, 640])
+    const footnote = item(2, 10, 'footnote', 'S', '1 https://github.com/example/project', [57, 660, 300, 680])
+    const tail = item(3, 10, 'paragraph', 'S', 'time. Vol quantifies the usable space.', [57, 690, 300, 720])
+    const doc = buildDoc([interruptedLeft, footnote, tail], [], { showNoise: false })
+    const passages = doc.blocks.filter((b) => b.type === 'passage') as Array<{ parts: TextItem[] }>
+    expect(passages).toHaveLength(2)
+    expect(passages[0].parts).toHaveLength(2)
+    expect(blockText(passages[0].parts)).toContain('computation time. Vol quantifies')
+    expect(passages[1].parts[0].kind).toBe('footnote')
   })
 
   it('页尾的半句和下页的后半句中间夹着被挪来的图/表注：跳过它们接回正文；括号结尾也算没写完', () => {

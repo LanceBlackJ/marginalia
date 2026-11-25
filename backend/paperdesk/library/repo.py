@@ -9,6 +9,7 @@ from ..context import AppContext
 from ..knowledge import store as kb_store  # 标签就是知识库主题；同时确保主题表已注册
 from ..materials import schema as _materials_schema  # noqa: F401  确保补充材料的表/列已注册
 from ..parsing.pdf_parser import PARSER_VERSION
+from ..parsing.metadata import clean_author_list
 from ..util import ApiError, dumps, loads, utcnow
 from ..db import register_column
 from . import filters, folders, reviews  # 导入时注册文库扩展表
@@ -29,7 +30,9 @@ def row_to_summary(row: sqlite3.Row) -> dict:
         "id": row["id"],
         "title": row["title"],
         "alias": row["alias"] or None,
-        "authors": loads(row["authors_json"], []),
+        # 旧版本可能已经把机构/出版信息写进 authors_json；读取层先净化，
+        # 避免在重新解析前污染文库列表、搜索和复制题录。
+        "authors": clean_author_list(loads(row["authors_json"], [])),
         "year": row["year"],
         "venue": row["venue"],
         "doi": row["doi"],

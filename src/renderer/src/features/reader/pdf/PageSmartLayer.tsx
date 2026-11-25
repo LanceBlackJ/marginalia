@@ -2,6 +2,9 @@ import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from '
 import { createPortal } from 'react-dom'
 import { Sigma } from 'lucide-react'
 import { Tex } from '@/features/formula/Tex'
+import { ZoomImage } from '@/components/ZoomImage'
+import { useBlobUrl } from '@/features/figures/useBlobUrl'
+import { textApi } from '@/lib/api.text'
 import { useNotesStore } from '@/features/notes/notesStore'
 import { useTextStore } from '@/features/text/textStore'
 import { usePrefs } from '@/stores/prefsStore'
@@ -17,7 +20,7 @@ function px(b: BBox, scale: number): CSSProperties {
   return { left: b[0] * scale, top: b[1] * scale, width: (b[2] - b[0]) * scale, height: (b[3] - b[1]) * scale }
 }
 
-/** 点击角标后在角标旁边展开的小面板：公式显示 KaTeX 与解释，图/表给出识别入口与现有结果。 */
+/** 点击角标后在角标旁边展开的小面板：公式显示 KaTeX 与解释，图/表默认显示原图。 */
 function RegionPopover({ region, anchor, onClose }: { region: Region; anchor: DOMRect; onClose: () => void }) {
   const equationsByOrd = useTextStore((s) => s.equationsByOrd)
   const tablesByCaption = useTextStore((s) => s.tablesByCaption)
@@ -26,7 +29,9 @@ function RegionPopover({ region, anchor, onClose }: { region: Region; anchor: DO
   const eqJobId = useTextStore((s) => s.eqJobId)
   const tblJobId = useTextStore((s) => s.tblJobId)
   const focusFigure = useReaderStore((s) => s.focusFigure)
+  const paperId = useReaderStore((s) => s.paperId)
   const ref = useRef<HTMLDivElement>(null)
+  const [showStructuredTable, setShowStructuredTable] = useState(false)
 
   useEffect(() => {
     const onDown = (e: MouseEvent): void => {
@@ -47,6 +52,10 @@ function RegionPopover({ region, anchor, onClose }: { region: Region; anchor: DO
   const top = Math.max(60, Math.min(anchor.bottom + 6, window.innerHeight - 260))
   const info = region.kind === 'equation' ? Array.from(equationsByOrd.values()).find((e) => e.id === region.id) : undefined
   const table = region.kind === 'table' && region.ord !== null ? tablesByCaption.get(region.ord) : undefined
+  const tableImage = useBlobUrl(
+    table && paperId && table.status === 'ready' ? () => textApi.tableVector(paperId, table.caption_ord, 200) : null,
+    [paperId, table?.caption_ord, table?.status]
+  )
 
   let body
   if (region.kind === 'equation') {
@@ -100,7 +109,7 @@ function RegionPopover({ region, anchor, onClose }: { region: Region; anchor: DO
         </button>
       </>
     )
-  } else if (table?.status === 'ready' && table.data) {
+  } else if (table?.status === 'ready' && table.data && showStructuredTable) {
     const rows = table.data.rows.slice(0, 4)
     body = (
       <>
@@ -117,6 +126,15 @@ function RegionPopover({ region, anchor, onClose }: { region: Region; anchor: DO
           </table>
         </div>
         <p className="pd-smart-note">只显示前 {rows.length} 行{table.data.rows.length > rows.length ? `，共 ${table.data.rows.length} 行` : ''}；完整表格和核对情况在文字界面里。</p>
+        <button type="button" className="pd-tp-link" onClick={() => setShowStructuredTable(false)}>查看原图</button>
+      </>
+    )
+  } else if (table?.status === 'ready' && table.data) {
+    body = (
+      <>
+        {tableImage.url ? <ZoomImage src={tableImage.url} alt={`${table.label} 原图`} className="pd-smart-table-image" /> : <p className="pd-smart-note">正在加载表格原图…</p>}
+        <p className="pd-smart-note">默认显示原图；结构化识别结果仅用于复制或检索。</p>
+        <button type="button" className="pd-tp-link" onClick={() => setShowStructuredTable(true)}>查看识别结果</button>
       </>
     )
   } else {
@@ -175,7 +193,7 @@ export const PageSmartLayer = memo(function PageSmartLayer({ page, scale }: { pa
     <div className="pd-page-smart">
       {regions.map((r) => (
         <button
-          key={`${r.kind}-${r.id}`}
+          key={`${r.kind}-${r.id}-${r.panel ?? 'all'}`}
           type="button"
           data-smart-badge
           className="pd-smart-badge"
@@ -185,13 +203,13 @@ export const PageSmartLayer = memo(function PageSmartLayer({ page, scale }: { pa
           aria-label={`${KIND_LABEL[r.kind]}${r.label ? ` ${r.label}` : ''}`}
           onClick={(e) => {
             e.stopPropagation()
-            setOpen(open?.region.kind === r.kind && open.region.id === r.id ? null : { region: r, rect: e.currentTarget.getBoundingClientRect() })
+            setOpen(open?.region.kind === r.kind && open.region.id === r.id && open.region.panel === r.panel ? null : { region: r, rect: e.currentTarget.getBoundingClientRect() })
           }}
         >
           {r.kind === 'equation' ? <Sigma size={11} /> : KIND_LABEL[r.kind]}
         </button>
       ))}
-      {regions.map((r) => open && open.region.kind === r.kind && open.region.id === r.id && <div key={`o-${r.kind}-${r.id}`} className="pd-smart-outline" style={px(r.bbox, scale)} />)}
+      {regions.map((r) => open && open.region.kind === r.kind && open.region.id === r.id && open.region.panel === r.panel && <div key={`o-${r.kind}-${r.id}-${r.panel ?? 'all'}`} className="pd-smart-outline" style={px(r.bbox, scale)} />)}
 
       {/* 页边：笔记（有原文段落的放在那一段旁边，没有的叠放在页边上部）、带批注文字的高亮、书签 */}
       {pageNotes.map((n, i) => {

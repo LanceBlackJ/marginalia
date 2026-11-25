@@ -1,4 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { IPC, type AppInfo, type BackendInfo, type BackendStatus } from '../shared/bridge'
 import type { BackendManager } from './backend'
 import type { SecretStore } from './secrets'
@@ -182,6 +184,17 @@ export function registerIpc(ctx: IpcContext): void {
       }
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'mailto:') throw new Error('仅允许打开 http、https 和 mailto 链接')
       await shell.openExternal(parsed.toString())
+    })
+  )
+
+  ipcMain.handle(
+    IPC.openPaperPdf,
+    guard(async (_e, paperId: unknown) => {
+      if (typeof paperId !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(paperId)) throw new Error('论文标识无效')
+      const pdf = join(ctx.dataDir, 'papers', paperId, 'original.pdf')
+      if (!existsSync(pdf)) throw new Error('这篇论文没有可用的 PDF 文件')
+      const error = await shell.openPath(pdf)
+      if (error) throw new Error(`无法打开 PDF：${error}`)
     })
   )
 

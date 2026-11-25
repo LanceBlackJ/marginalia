@@ -20,7 +20,9 @@ export interface EquationInfo {
 export interface EqProgress {
   total: number
   done: number
+  review: number
   failed: number
+  pending: number
   complete: boolean
 }
 
@@ -34,7 +36,7 @@ export function mergeEquations(list: EquationItem[], res: EquationsLatex | null)
     out.set(e.passage_ord, {
       id: e.id,
       number: e.number,
-      latex: r?.status === 'ok' ? r.latex : null,
+      latex: r?.status === 'ok' || r?.status === 'review' ? r.latex : null,
       confidence: r?.confidence ?? null,
       status: r?.status ?? 'none',
       warnings: r?.warnings ?? [],
@@ -45,8 +47,12 @@ export function mergeEquations(list: EquationItem[], res: EquationsLatex | null)
 }
 
 const autoTried = new Set<string>()
-const autoEqStarted = new Set<string>()
-const autoTblStarted = new Set<string>()
+/**
+ * 公式自动启动只需要防止同一次加载期间的并发请求。
+ * 不能把 paperId 永久记在这里：任务失败、被取消或重新解析后，重新打开论文必须还能再次启动识别。
+ */
+const eqAutoStartInFlight = new Set<string>()
+const eqAutoRetryCount = new Map<string, number>()
 
 /** 表格相关状态的初始值（切换论文、重置时整体还原）。 */
 const TBL_INIT = {
@@ -82,6 +88,7 @@ interface TextState {
   headingTr: Record<string, string>
   trTotal: number
   trDone: number
+  trFailed: number
   trComplete: boolean
   trModels: string[]
   jobId: string | null
@@ -164,7 +171,23 @@ export const useTextStore = create<TextState>((set, get) => {
         set({ eqMsg: j.message || '正在识别公式…', eqProgress: j.progress })
         await get().refreshEquations()
         if (j.status === 'completed' || j.status === 'failed' || j.status === 'cancelled') {
-          set({ eqJobId: null, eqProgress: undefined, eqError: j.status === 'failed' ? (j.error ?? '公式识别失败') : null })
+          const latest = get().eq
+          const incomplete = latest.total > 0 && !latest.complete
+          const retryCount = eqAutoRetryCount.get(paperId) ?? 0
+          set({
+            eqJobId: null,
+            eqProgress: undefined,
+            eqError: j.status === 'failed' ? (j.error ?? '公式识别失败') : null
+          })
+          // “任务完成但仍有公式没有通过校验”属于可继续处理的状态。
+          // 自动补跑一次，避免用户看到永远停留在“等待识别公式…”。
+          // 若模型/配置本身失败，则保留错误让用户看到真实原因，不做无限重试。
+          if (j.status === 'completed' && incomplete && retryCount < 1) {
+            eqAutoRetryCount.set(paperId, retryCount + 1)
+            window.setTimeout(() => {
+              if (get().paperId === paperId && !get().eqJobId) void get().startEquations(false)
+            }, 250)
+          }
           return
         }
       } catch {
@@ -208,6 +231,7 @@ export const useTextStore = create<TextState>((set, get) => {
     headingTr: {},
     trTotal: 0,
     trDone: 0,
+    trFailed: 0,
     trComplete: false,
     trModels: [],
     jobId: null,
@@ -215,7 +239,7 @@ export const useTextStore = create<TextState>((set, get) => {
     progress: undefined,
     equationsByOrd: new Map(),
     figuresByCaption: new Map(),
-    eq: { total: 0, done: 0, failed: 0, complete: false },
+    eq: { total: 0, done: 0, review: 0, failed: 0, pending: 0, complete: false },
     eqList: [],
     eqJobId: null,
     eqProgress: undefined,
@@ -229,7 +253,7 @@ export const useTextStore = create<TextState>((set, get) => {
         const res = await textApi.equationsLatex(id)
         if (get().paperId !== id) return
         set({
-          eq: { total: res.total, done: res.done, failed: res.failed, complete: res.complete },
+          eq: { total: res.total, done: res.done, review: res.review ?? 0, failed: res.failed, pending: res.pending ?? 0, complete: res.complete },
           equationsByOrd: mergeEquations(get().eqList, res)
         })
       } catch {
@@ -247,7 +271,13 @@ export const useTextStore = create<TextState>((set, get) => {
           pollEq(r.job_id, id)
         } else {
           await get().refreshEquations()
-          if (manual) toast.info('没有需要识别的公式')
+          const current = get().eq
+          if (!current.complete && current.total > 0) {
+            set({ eqError: '公式识别任务没有成功启动，请检查视觉模型配置后重试' })
+            if (manual) toast.error('无法开始识别公式', '公式识别任务没有成功启动，请检查视觉模型配置后重试')
+          } else if (manual) {
+            toast.info('没有需要识别的公式')
+          }
         }
       } catch (err) {
         set({ eqError: errorMessage(err) })
@@ -315,10 +345,11 @@ export const useTextStore = create<TextState>((set, get) => {
       stopPolling()
       set({
         ...TBL_INIT, retranslating: new Set<number>(),
-        paperId, status: 'loading', error: null, items: [], revision: null, trans: new Map(), tableTr: {}, headingTr: {}, trTotal: 0, trDone: 0, trComplete: false, trModels: [],
+        paperId, status: 'loading', error: null, items: [], revision: null, trans: new Map(), tableTr: {}, headingTr: {}, trTotal: 0, trDone: 0, trFailed: 0, trComplete: false, trModels: [],
         jobId: null, jobMsg: '', progress: undefined, equationsByOrd: new Map(), figuresByCaption: new Map(),
-        eq: { total: 0, done: 0, failed: 0, complete: false }, eqList: [], eqJobId: null, eqProgress: undefined, eqMsg: '', eqError: null
+        eq: { total: 0, done: 0, review: 0, failed: 0, pending: 0, complete: false }, eqList: [], eqJobId: null, eqProgress: undefined, eqMsg: '', eqError: null
       })
+      eqAutoRetryCount.delete(paperId)
       try {
         const t = await textApi.text(paperId)
         if (get().paperId !== paperId) return
@@ -348,12 +379,12 @@ export const useTextStore = create<TextState>((set, get) => {
       // 图与公式：只读已有结果，不调用模型
       void (async () => {
         try {
-          // 逻辑图：解析器切碎的子图已按图注归并，bbox 是整张图的外框（内联显示整张图，而不是其中一块）
+          // 逻辑图：内联显示整张图；复合图的 panels 另用于正文引用和 PDF 定位
           const figs = await visionApi.figures(paperId)
           if (get().paperId !== paperId) return
           const m = new Map<number, FigureRegion>()
           for (const f of figs.items) {
-            if (f.caption_ord !== null && f.kind === 'figure') m.set(f.caption_ord, { id: f.id, page: f.page, bbox: f.bbox, kind: 'figure', label: f.label, caption_ord: f.caption_ord })
+            if (f.caption_ord !== null && f.kind === 'figure') m.set(f.caption_ord, { id: f.id, page: f.page, bbox: f.bbox, kind: 'figure', label: f.label, caption_ord: f.caption_ord, panels: f.panels })
           }
           set({ figuresByCaption: m })
         } catch {
@@ -365,23 +396,23 @@ export const useTextStore = create<TextState>((set, get) => {
           set({ eqList: eqs, equationsByOrd: mergeEquations(eqs, null) })
           await get().refreshEquations()
           if (get().paperId !== paperId || eqs.length === 0) return
-          // 之前开始的识别任务还在跑：接着显示进度；否则还有没识别的公式就自动开始（每篇论文只自动开始一次）
-          const running = [
-            ...(await api.jobs.list({ status: 'running', type: 'equations_latex' })).items,
-            ...(await api.jobs.list({ status: 'pending', type: 'equations_latex' })).items
-          ].find((j) => j.paper_id === paperId)
-          if (running) {
-            set({ eqJobId: running.id, eqMsg: running.message || '正在识别公式…', eqProgress: running.progress })
-            pollEq(running.id, paperId)
-          } else if (!get().eq.complete && !autoEqStarted.has(paperId)) {
-            autoEqStarted.add(paperId)
-            await get().startEquations(false)
+          // 直接调用幂等的后端 enqueue：后端会复用已有的 pending/running 任务。
+          // 不先查询全局任务列表，避免任务列表请求失败时把公式永远留在“等待识别”。
+          if (get().eq.total > 0 && (!get().eq.complete || get().eq.failed > 0) && !eqAutoStartInFlight.has(paperId)) {
+            // 后端 enqueue 是幂等的：只在当前异步加载链路内去重，不能永久记住“尝试过”。
+            // 这样失败后重新打开、重新解析或切换回来时都会再次自动识别。
+            eqAutoStartInFlight.add(paperId)
+            try {
+              await get().startEquations(false)
+            } finally {
+              eqAutoStartInFlight.delete(paperId)
+            }
           }
         } catch {
           /* 没有公式信息就只显示文字层 */
         }
       })()
-      // 表格：先读已有结果（不调用模型）；还有没识别的就自动开始（每篇论文只自动开始一次）
+      // 表格：先读已有结果（不调用模型），只接管已经存在的任务进度；启动由 ReaderPage 统一负责
       void (async () => {
         try {
           await get().refreshTables()
@@ -393,9 +424,6 @@ export const useTextStore = create<TextState>((set, get) => {
           if (running) {
             set({ tblJobId: running.id, tblMsg: running.message || '正在识别表格…', tblProgress: running.progress })
             pollTbl(running.id, paperId)
-          } else if (!get().tbl.complete && !autoTblStarted.has(paperId)) {
-            autoTblStarted.add(paperId)
-            await get().startTables(false)
           }
         } catch {
           /* 没有表格信息就只显示文字层 */
@@ -407,9 +435,9 @@ export const useTextStore = create<TextState>((set, get) => {
       stopPolling()
       set({
         ...TBL_INIT, retranslating: new Set<number>(),
-        paperId: null, status: 'idle', error: null, items: [], revision: null, trans: new Map(), tableTr: {}, headingTr: {}, trTotal: 0, trDone: 0, trComplete: false, trModels: [],
+        paperId: null, status: 'idle', error: null, items: [], revision: null, trans: new Map(), tableTr: {}, headingTr: {}, trTotal: 0, trDone: 0, trFailed: 0, trComplete: false, trModels: [],
         jobId: null, jobMsg: '', progress: undefined, equationsByOrd: new Map(), figuresByCaption: new Map(),
-        eq: { total: 0, done: 0, failed: 0, complete: false }, eqList: [], eqJobId: null, eqProgress: undefined, eqMsg: '', eqError: null
+        eq: { total: 0, done: 0, review: 0, failed: 0, pending: 0, complete: false }, eqList: [], eqJobId: null, eqProgress: undefined, eqMsg: '', eqError: null
       })
     },
 
@@ -438,6 +466,7 @@ export const useTextStore = create<TextState>((set, get) => {
           headingTr: t.headings ?? {},
           trTotal: t.total,
           trDone: t.done,
+          trFailed: t.failed ?? 0,
           // 表格里还有没翻译的单元格，也算“还没翻完”，这样“继续翻译”不会消失
           trComplete: t.complete && cellsMissing <= 0,
           trModels: t.models

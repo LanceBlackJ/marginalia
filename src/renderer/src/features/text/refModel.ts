@@ -18,17 +18,36 @@ export interface ParaRefs {
   zh?: boolean
 }
 
-/** 一个显示块可能由几个相邻段落拼成：把它们各自的引用信息合并起来；都没有就返回 null。 */
-export function mergeParaRefs(ords: readonly number[], map: ReadonlyMap<number, ParaRefs>): ParaRefs | null {
-  const found = ords.map((o) => map.get(o)).filter((x): x is ParaRefs => !!x)
+/**
+ * 一个显示块可能由几个相邻的 PDF 段落拼成：把各段引用信息合并起来。
+ *
+ * 关键点是作者-年份引用的 start/end 是“所在原始段落内”的坐标，而显示块
+ * 会把这些段落用一个空格接起来。旧实现直接 flatMap，导致第二段的坐标又
+ * 从 0 开始；排序后后一段的引用会被当成嵌套/重复标记跳过，尤其会漏掉
+ * “(Hong et al.; Li et al.; Wu et al.)”和下一段的 “(Ghafarollahi & Buehler)”。
+ * 传入各段长度后把坐标平移到显示块坐标，保证跨页、跨栏、跨浮动图表的段落
+ * 与单段落行为完全一致。没有提供长度时保留旧的纯合并行为，兼容独立调用者。
+ */
+export function mergeParaRefs(ords: readonly number[], map: ReadonlyMap<number, ParaRefs>, partLengths?: readonly number[]): ParaRefs | null {
+  const found = ords.map((o, i) => ({ refs: map.get(o), offset: partOffset(i, partLengths) })).filter((x): x is { refs: ParaRefs; offset: number } => !!x.refs)
   if (found.length === 0) return null
-  if (found.length === 1) return found[0]
+  if (found.length === 1 && (!partLengths || partLengths.length <= 1)) return found[0].refs
   return {
-    sup: new Set(found.flatMap((f) => [...f.sup])),
-    text: found.flatMap((f) => [...f.text]),
-    loose: new Set(found.flatMap((f) => [...(f.loose ?? [])])),
-    zh: found.some((f) => f.zh)
+    sup: new Set(found.flatMap(({ refs }) => [...refs.sup])),
+    text: found.flatMap(({ refs, offset }) => refs.text.map((marker) => offsetMarker(marker, offset))),
+    loose: new Set(found.flatMap(({ refs }) => [...(refs.loose ?? [])])),
+    zh: found.some(({ refs }) => refs.zh)
   }
+}
+
+function partOffset(index: number, lengths: readonly number[] | undefined): number {
+  if (!lengths || index === 0) return 0
+  // blockText/joinParts inserts exactly one space between adjacent parts.
+  return lengths.slice(0, index).reduce((sum, length) => sum + length, 0) + index
+}
+
+function offsetMarker(marker: CitationMarker, offset: number): CitationMarker {
+  return offset === 0 ? marker : { ...marker, start: marker.start + offset, end: marker.end + offset }
 }
 
 const RANGE_MAX = 30

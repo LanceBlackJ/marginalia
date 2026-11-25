@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 
 import pymupdf
 
+from .datablocks import split_bullet_text
+
 LIGATURES = {"ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl", "­": ""}
 _LIG_RE = re.compile("|".join(map(re.escape, LIGATURES)))
 _LIG_CHARS = frozenset("ﬀﬁﬂﬃﬄ")
@@ -21,7 +23,7 @@ _LIG_CHARS = frozenset("ﬀﬁﬂﬃﬄ")
 # 数学字体：自定义编码的“带数字后缀”字体变体（MinionPro-It2 / Regular3…）、CM 数学字体、STIX、Symbol 等
 MATH_FONT_RE = re.compile(
     r"((?<!glosa)math|symbol|stix|cmmi|cmsy|cmex|cmmib|cmbsy|msam|msbm|mnsymbol|extension|mtextra|euclid|"
-    r"lmmath|latinmodern-math|cambria\s*math|advmacmth|advp4)|-(?:regular|italic|it)\d+(?:\+\d+)?$",
+    r"lmmath|latinmodern-math|cambria\s*math|advmacmth|advp4|mt2h)|-(?:regular|italic|it)\d+(?:\+\d+)?$",
     re.I,
 )
 MATH_CHARS = set("∑∏∫√∞≈≤≥≠∈∉⊂⊆⊃⊇∪∩∂∇∀∃±×÷∘→←↔⇒⇐⇔⟨⟩⟦⟧αβγδεζηθικλμνξπρστυφχψωΓΔΘΛΞΠΣΦΨΩ¼ðÞ")
@@ -149,7 +151,7 @@ class Block:
     bold: float
     nlines: int
     col: str = "F"
-    kind: str = "paragraph"  # paragraph | formula | figure_text | caption
+    kind: str = "paragraph"  # paragraph | aside | footnote | formula | figure_text | caption
     level: int = 0
     run_in: str | None = None  # 行内粗体小标题（如 “Problem formalization.”）
     eq_number: str | None = None
@@ -406,7 +408,11 @@ def _stack_fractions(page: pymupdf.Page, spans: list[Span]) -> list[Span]:
         x0, x1 = bar.x0 - 3.0, bar.x1 + 3.0
         # 按片段的中心点分上下：减号这类字形的包围盒会跨过分数线（m−1 的 “−” 落在线上），按整个包围盒分会把它漏掉
         num = [s for s in spans if id(s) not in used and s.x0 >= x0 and s.x1 <= x1 and y - 14 <= (s.y0 + s.y1) / 2 < y and s.text.strip()]
-        den = [s for s in spans if id(s) not in used and s.x0 >= x0 and s.x1 <= x1 and y < (s.y0 + s.y1) / 2 <= y + 14 and s.text.strip()]
+        # 14pt 的固定窗口会把下一行同一列的正文也吸进分母（尤其是
+        # ``s_f/(N-1)`` 紧贴段落下一行时）。按正文行高收紧下界，仍
+        # 给小字号分母留出足够的上下空间。
+        den_limit = y + max(8.0, 1.2 * body)
+        den = [s for s in spans if id(s) not in used and s.x0 >= x0 and s.x1 <= x1 and y < (s.y0 + s.y1) / 2 <= den_limit and s.text.strip()]
         if not num or not den or any(s.size >= 0.9 * body for s in num + den):
             continue  # 整行大小的分式是单独的公式块，不在这里处理
         num.sort(key=lambda s: s.x0)
@@ -556,7 +562,89 @@ def detect_gutter(spans: list[Span], page_h: float | None = None) -> tuple[float
     """栏间沟。先在页面正中间找（普通两栏）；找不到再放宽范围找一次——首页左边常有一条窄的侧栏
     （PLOS ONE、Frontiers 的版权、日期、基金信息），沟不在页面正中，居中找就会把侧栏和正文一行一行交错拼在一起。
     放宽后要求两侧都是成段的文字（见 _gutter 末尾），避免把单栏页里偶然的空白条当成栏沟。"""
-    return _gutter(spans, page_h, 0.14, 0.25, 5) or _gutter(spans, page_h, 0.36, 0.1, 6, True)
+    return (
+        _gutter(spans, page_h, 0.14, 0.25, 5)
+        or _gutter(spans, page_h, 0.36, 0.1, 6, True)
+        # 页面上方的图表/图注可能遮掉大部分栏沟证据，但正文两侧仍然
+        # 有稳定的窄片段。这个较宽的普通栏搜索只在前两档失败后启用，
+        # 不把“侧栏”规则的跨栏限制带进真正的双栏页面。
+        or _gutter(spans, page_h, 0.28, 0.12, 4)
+    )
+
+
+def has_full_width_body(spans: list[Span], gutter: tuple[float, float], body: float,
+                        page_h: float | None = None) -> bool:
+    """判断候选栏沟是否把单栏正文误判成了双栏。
+
+    论文通常在同一份 PDF 中混用双栏正文、单栏图注和整宽图表。文档级栏沟
+    先验因此不能直接套到每一页：在“整宽图 + 单栏正文”的页面上，真正的
+    正文行会连续穿过候选栏沟，若仍按左右栏切开，就会把一句话或一个列表
+    拆成两个互相重叠的块。这里只统计页面中段的长文字行，并要求它们在
+    较长的纵向范围内持续出现；这样不会把页眉、标题或一条整宽题注误判为
+    单栏页面，也不依赖任何论文标题或具体文字。
+    """
+    if not spans or body <= 0:
+        return False
+    g0, g1 = gutter
+    height = page_h or max((s.y1 for s in spans), default=0.0)
+    if height <= 0:
+        return False
+    # A page may mix full-width prose with a two-column text/figure band. In
+    # that case the page-wide crossing spans are often produced by the PDF
+    # text layer after the figure has ended, but disabling the gutter globally
+    # would make the earlier left-column prose swallow chart labels. Strong
+    # evidence of two populated columns in the same vertical range wins over
+    # the later full-width rows. This is deliberately geometric so it works
+    # for figures, tables, captions, and ordinary prose alike.
+    def row_centers(items: list[Span]) -> list[float]:
+        rows: list[float] = []
+        for span in sorted(items, key=lambda item: (item.y0 + item.y1) / 2.0):
+            y = (span.y0 + span.y1) / 2.0
+            if not rows or y - rows[-1] > 1.35 * body:
+                rows.append(y)
+            else:
+                rows[-1] = (rows[-1] + y) / 2.0
+        return rows
+
+    left_rows = row_centers([
+        s for s in spans
+        if s.x1 <= g0 + 2.0 and len(s.text.strip()) >= 2 and s.size >= 0.78 * body
+    ])
+    right_rows = row_centers([
+        s for s in spans
+        if s.x0 >= g1 - 2.0 and len(s.text.strip()) >= 2 and s.size >= 0.78 * body
+    ])
+    if len(left_rows) >= 8 and len(right_rows) >= 8:
+        overlap = min(max(left_rows), max(right_rows)) - max(min(left_rows), min(right_rows))
+        if overlap >= max(60.0, 6.0 * body):
+            return False
+    # A normal left-column line often ends a few points to the right of the
+    # estimated gutter (the gutter is intentionally narrow).  Requiring only
+    # ``x1 >= g1`` therefore mistakes almost every left-column line for a
+    # full-width line and disables the two-column splitter.  A true full-width
+    # text span reaches well into the opposite column; use a fraction of that
+    # column's width as the crossing margin instead of the gutter width itself.
+    page_width = max((s.x1 for s in spans), default=g1 + 1.0)
+    crossing_margin = max(18.0, 0.28 * max(1.0, page_width - g1))
+    candidates = [
+        s for s in spans
+        if s.x0 <= g0 - 5.0 and s.x1 >= g1 + crossing_margin
+        and len(s.text.strip()) >= 12
+        and s.y0 >= 0.14 * height and s.y1 <= 0.90 * height
+        and s.size >= 0.78 * body
+    ]
+    if len(candidates) < 8:
+        return False
+    ys = sorted((s.y0 + s.y1) / 2.0 for s in candidates)
+    rows: list[float] = []
+    for y in ys:
+        if not rows or y - rows[-1] > 1.35 * body:
+            rows.append(y)
+        else:
+            rows[-1] = (rows[-1] + y) / 2.0
+    if len(rows) < 8:
+        return False
+    return rows[-1] - rows[0] >= max(80.0, 8.0 * body)
 
 # ---------------------------------------------------------------- 行重组
 def _classify(spans: list[Span], gutter: tuple[float, float] | None) -> None:
@@ -628,7 +716,23 @@ def _line_from(spans: list[Span]) -> Line:
             gap = s.x0 - prev_s.x1
             alnum_edge = prev_s.text.rstrip()[-1:].isalnum() and t.lstrip()[:1].isalnum()
             similar = min(s.size, prev_s.size) >= 0.85 * max(s.size, prev_s.size)
-            need = gap > 0.12 * main.size or (alnum_edge and similar and prev_s.font != s.font and gap > 0.0)
+            # PDF 文字层常把单位上标（m²、s⁻¹）作为独立的小字号 span。
+            # 它与前一个 span 横向相贴、基线抬高时不能插入普通词间空格，
+            # 否则正文会变成 ``obs/m 2``，后续行内公式识别也无法还原幂。
+            adjacent_script = (
+                len(s.text.strip()) <= 3 and s.size <= 0.84 * prev_s.size
+                and s.y1 <= prev_s.y1 + 0.5 and -4.0 <= gap <= 4.0
+            )
+            # 数学字体的变量/下标经常与正文 span 贴在一起（例如
+            # ``into`` + ``s_f`` 会被拼成 ``intosf``）。只要两边确实
+            # 是正文与数学片段的边界，就保留一个词间空格；同一公式
+            # 内的连续数学 span 仍按原位置相连，不会把公式拆开。
+            math_boundary = (
+                alnum_edge
+                and bool(prev_s.math) != bool(s.math)
+                and gap >= -0.2
+            )
+            need = math_boundary or ((not adjacent_script) and (gap > 0.12 * main.size or (alnum_edge and similar and prev_s.font != s.font and gap > 0.0)))
             if set(s.text.strip()) <= _LIG_CHARS or set(prev_s.text.strip()) <= _LIG_CHARS:
                 need = gap > 0.5 * main.size  # 连字（ﬁ）单独排在一个子集字体里：和前后字母之间不是词间空格
             if need and not parts[-1].endswith(" ") and not t.startswith(" "):
@@ -678,6 +782,53 @@ def _script_adjacent(cur: list[Span], sp: Span) -> bool:
         if c.size <= 0.85 * sp.size and 1 <= len(c.text.strip()) <= 3:
             return True
     return False
+
+
+def _align_inline_scripts_for_clustering(spans: list[Span], gutter: tuple[float, float] | None) -> None:
+    """让独立绘制的上下标在聚类前跟随同栏的基字。
+
+    PDF 常把 ``m`` 和 ``2`` 作为两个文字对象输出。若 ``2`` 的基线比同一
+    行正文抬高几磅，按全页基线排序时它可能先和另一栏的正文结成一个簇，
+    之后就会被拆成单独一行，最终出现 ``obs/m 2`` 或重复的“公式行”。
+    这里只调整用于行聚类的 baseline，不改变字形的真实 bbox；候选基字必须
+    同栏、横向紧邻且字号明显更大，因此不会把普通脚注、列表编号或另一栏
+    的文字跨栏吸进来。
+    """
+    if not spans:
+        return
+
+    def column(s: Span) -> str:
+        if gutter is None:
+            return "F"
+        g0, g1 = gutter
+        if s.x1 <= g0 + 2:
+            return "L"
+        if s.x0 >= g1 - 2:
+            return "R"
+        return "F"
+
+    for script in spans:
+        text = script.text.strip()
+        if not (1 <= len(text) <= 3 and script.size > 0):
+            continue
+        candidates: list[tuple[float, float, Span]] = []
+        script_col = column(script)
+        for base in spans:
+            if base is script or not base.text.strip() or base.size < 1.15 * script.size:
+                continue
+            if script_col != column(base) or script_col == "F":
+                continue
+            horizontal = min(abs(script.x0 - base.x1), abs(base.x0 - script.x1))
+            if horizontal > 4.0:
+                continue
+            if abs(script.baseline - base.baseline) > 0.8 * max(base.size, script.size):
+                continue
+            vertical = max(base.y0 - script.y1, script.y0 - base.y1, 0.0)
+            if vertical > 0.75 * base.size:
+                continue
+            candidates.append((abs(script.baseline - base.baseline), horizontal, base))
+        if candidates:
+            script.baseline = min(candidates, key=lambda item: (item[0], item[1]))[2].baseline
 
 
 def _cluster(group: list[Span]) -> list[list[Span]]:
@@ -731,6 +882,23 @@ def _split_by_gutter(group: list[Span], gutter: tuple[float, float] | None) -> l
     right = [s for s in group if s not in left and (s.x0 >= g1 - 2 or (s.x0 >= g0 + 2 and s.x0 >= mid_x))]
     mid = [s for s in group if s not in left and s not in right]
     if mid:
+        # A text-layer word may extend a few points into the gutter. If the
+        # remainder of the visual line then jumps a full column width, this is
+        # usually a body line plus a chart label on the same baseline, not a
+        # genuine full-width line. Split only when both sides stay near their
+        # respective columns; ordinary titles/captions remain F.
+        ordered = sorted(group, key=lambda s: s.x0)
+        candidates: list[tuple[float, int]] = []
+        for i in range(1, len(ordered)):
+            gap = ordered[i].x0 - ordered[i - 1].x1
+            if gap < max(12.0, 1.1 * min(ordered[i - 1].size, ordered[i].size)):
+                continue
+            a, b = ordered[:i], ordered[i:]
+            if max(s.x1 for s in a) <= g1 + max(8.0, 1.5 * min(s.size for s in a)) and min(s.x0 for s in b) >= mid_x - 5.0:
+                candidates.append((gap, i))
+        if candidates:
+            _, cut = max(candidates)
+            return [("L", ordered[:cut]), ("R", ordered[cut:])]
         return [("F", group)]  # 有片段跨过栏沟：整宽行（图注、作者行、通栏标题）
     if left and right:
         # 按栏沟两侧紧挨着的两个片段里较小的字号比：右栏是 14pt 的粗体标题、左栏是 10pt 正文时，
@@ -739,7 +907,13 @@ def _split_by_gutter(group: list[Span], gutter: tuple[float, float] | None) -> l
         tail = max(left, key=lambda s: s.x1)
         size = min(lead.size, tail.size)
         gap = lead.x0 - tail.x1
-        if gap >= max(6.0, 0.9 * size):
+        # 双栏 PDF 的栏沟通常只有 7–10pt；如果把“正文行尾到右栏首词”
+        # 要求达到接近一个完整字宽，恰好会把两栏同基线的内容合成 F 行。
+        # 一旦合成 F 行，reading_order 会在错误的位置刷新，正文、图注和
+        # 图内文字就会互相穿插。真正的通栏连续文字要么有跨沟的 span，
+        # 要么两侧几乎相接；这里对已经明确落在沟两侧的片段使用更保守的
+        # 最小间隔，保留极小间距的连续文本，同时正确拆开正常栏沟。
+        if gap >= max(4.0, 0.55 * size, 0.35 * (g1 - g0)):
             return [("L", left), ("R", right)]
         return [("F", group)]  # 两侧文字几乎相连：跨栏的连续文字
     return [("L" if left else "R", group)]
@@ -925,7 +1099,13 @@ def _merge_orphan_script_lines(lines: list[Line], body: float) -> list[Line]:
         base = min(candidates, key=lambda x: x[:3])[3]
         merged = _line_from(list(base.spans) + list(small.spans))
         merged.cls, merged.region, merged.role, merged.in_figure = base.cls, base.region, base.role, base.in_figure
-        idx = out.index(base)
+        # 前一次合并可能已经用一个新 Line 替换了 base；不要用 dataclass
+        # 的值相等查找（新旧行的 spans 只差一个上标时也可能相等/不相等），
+        # 而是按对象身份定位当前仍在输出列表中的原行。找不到时说明它
+        # 已经被合并进别的行，本次小标记保留为独立对象，不能让整篇解析崩溃。
+        idx = next((i for i, current in enumerate(out) if current is base), None)
+        if idx is None:
+            continue
         out[idx] = merged
         gone.add(id(small))
     return [line for line in out if id(line) not in gone]
@@ -1207,6 +1387,7 @@ def build_lines(spans: list[Span], gutter: tuple[float, float] | None, body: flo
     # 首字下沉：单个大号字母，并入其右侧缩进行的开头
     _fix_raised_radicals(spans)
     _fix_tall_operators(spans)
+    _align_inline_scripts_for_clustering(spans, gutter)
     caps = [s for s in spans if len(s.text.strip()) == 1 and s.text.strip().isalpha() and s.size >= 2.2 * body]
     spans = [s for s in spans if s not in caps]
     lines: list[Line] = []
@@ -1673,6 +1854,17 @@ def _equation_blocks(lines: list[Line], page_no: int, body: float, skip: set[int
             continue
         lead = 1.25 * a.size
         group = [a]
+
+        def prose_between(start: Line, end: Line) -> bool:
+            return any(
+                mid is not start and mid is not end and not mid.in_figure
+                and start.baseline < mid.baseline < end.baseline
+                and mid.cls == start.cls
+                and min(mid.x1, end.x1) - max(mid.x0, end.x0) > 0
+                and (_prosey(mid) or (mid.math < 0.18 and len(mid.text.strip()) >= 12))
+                for mid in lines
+            )
+
         for l in lines:
             if l is a or id(l) in taken or id(l) in skip or l.in_figure or l.cls != a.cls and a.cls != "F" and l.cls != "F":
                 continue
@@ -1685,6 +1877,13 @@ def _equation_blocks(lines: list[Line], page_no: int, body: float, skip: set[int
             formula_fragment = l.math >= 0.18 or bool(re.match(r"^\s*(?:[√∫∑∏]|\d+\s*[,：:])", l.text))
             if not (a.baseline - 2.4 * lead <= l.baseline <= a.baseline + (2.8 if formula_fragment else 1.9) * lead):
                 continue
+            # 一个带编号的公式后面常紧跟“Let ...”等正文，正文的下一行又是
+            # 一个无编号显示式。仅靠垂直距离会把后一个显示式吸进前一个公式，
+            # 于是原图裁剪和识别结果会把两个公式显示成一个。若候选行下方有
+            # 同栏、横向相交的明显正文行作为视觉屏障，就让候选行独立回到后续
+            # 分段流程；真正的多行公式中间不会出现这样的屏障。
+            if l.baseline > a.baseline and prose_between(a, l):
+                continue
             small_fragment = l.size <= 0.85 * a.size and len(l.text) <= 30
             if l.math < 0.2 and len(l.text) > 10 and not small_fragment and not formula_fragment:
                 continue  # 非数学的文字行（段落尾巴）不属于公式
@@ -1693,15 +1892,206 @@ def _equation_blocks(lines: list[Line], page_no: int, body: float, skip: set[int
             group.append(l)
         if len(group) == 1 and a.math < 0.2 and not re.search(r"[=≤≥<>≈≡∈]", a.text):
             continue  # 单独一行、数学符号很少、也没有等号/不等号：是句末带着“(3)”的正文，不是公式
-        for l in group:
-            taken.add(id(l))
         group.sort(key=lambda l: (round(l.baseline / 3), l.x0))
-        text = clean_text(" ".join(l.text for l in group))
-        blk = Block(page_no, min(l.x0 for l in group), min(l.y0 for l in group), max(l.x1 for l in group),
-                    max(l.y1 for l in group), text, a.size, 0.0, len(group), a.cls, "formula", lines=group)
+        # 文字层有时把编号公式后紧接的正文首行也吸进同一个视觉区域，
+        # 例如 ``(14) where we define ...``。编号已经结束后，后面的行
+        # 必须留回普通段落处理；否则公式截图、公式识别和正文翻译都会重复。
+        formula_group = group
+        tag_i = next((i for i, ln in enumerate(group) if EQ_NUMBER_RE.search(ln.text)), None)
+        if tag_i is not None and tag_i + 1 < len(group):
+            end_i = tag_i + 1
+            # 公式编号可能和分母、矩阵底行不在同一条文字行；这些短的高数学比例
+            # 行仍属于公式。只有遇到明显的自然语言行（where/which/and …）时才
+            # 把后面的内容留回正文。
+            while end_i < len(group):
+                nxt = group[end_i]
+                if (nxt.math < 0.18 or _prosey(nxt) or len(nxt.text.strip()) > 80
+                        or re.match(r"^\s*(?:where|which|and|with|thus|because|for)\b", nxt.text, re.I)):
+                    break
+                end_i += 1
+            formula_group = group[:end_i]
+        for l in formula_group:
+            taken.add(id(l))
+        text = clean_text(" ".join(l.text for l in formula_group))
+        blk = Block(page_no, min(l.x0 for l in formula_group), min(l.y0 for l in formula_group), max(l.x1 for l in formula_group),
+                    max(l.y1 for l in formula_group), text, a.size, 0.0, len(formula_group), a.cls, "formula", lines=formula_group)
         m = EQ_NUMBER_RE.search(a.text)
         blk.eq_number = m.group(1) if m else None
         blocks.append(blk)
+    # 某些 PDF 的数学文字层会把相邻编号公式的同一行复制到两个视觉块里：
+    # 上一个公式的多行归并把下一公式的首行吞进去，而下一个公式又保留了这行。
+    # 只针对相邻、都有编号的公式块做行级去重；不同编号的真正重复表达式仍保留，
+    # 也不会影响没有编号的正文行内公式。
+    blocks.sort(key=lambda b: (b.y0, b.x0))
+
+    def line_key(text: str) -> str:
+        return re.sub(r"\s+", "", text).replace("−", "-").replace("–", "-")
+
+    def refresh(block: Block, kept: list[Line]) -> None:
+        block.lines = kept
+        block.nlines = len(kept)
+        block.x0 = min(l.x0 for l in kept)
+        block.y0 = min(l.y0 for l in kept)
+        block.x1 = max(l.x1 for l in kept)
+        block.y1 = max(l.y1 for l in kept)
+        block.text = clean_text(" ".join(l.text for l in kept))
+
+    # 文字层有时会漏掉矩阵中间的一行，但后一个编号公式的包围盒仍然会
+    # 跨过这段垂直区域。若只按 ``line in other.lines`` 判断所有权，前一个
+    # 公式的回收逻辑仍会把这条漏行吸进去，最终出现“上下两个公式重复”。
+    # 先按同栏的编号公式包围盒清理这种隐含重叠；编号行本身不可能被移除，
+    # 因为它通常位于后一个公式的 y0 之前或不在后一个公式的垂直范围内。
+    for earlier in sorted(
+        [b for b in blocks if b.eq_number is not None and b.lines],
+        key=lambda b: (b.page, b.col, b.y0, b.x0),
+    ):
+        for later in blocks:
+            if later is earlier or later.eq_number is None or not later.lines:
+                continue
+            if later.page != earlier.page or later.col != earlier.col or later.y0 <= earlier.y0:
+                continue
+            if min(earlier.x1, later.x1) <= max(earlier.x0, later.x0) + 2.0:
+                continue
+            overlap = [
+                ln for ln in earlier.lines
+                if later.y0 - 1.0 <= ln.y0 and ln.y1 <= later.y1 + 1.0
+                and min(ln.x1, later.x1) > max(ln.x0, later.x0) + 2.0
+                and not EQ_NUMBER_RE.search(ln.text)
+            ]
+            if overlap and len(overlap) < len(earlier.lines):
+                refresh(earlier, [ln for ln in earlier.lines if ln not in overlap])
+
+    # 公式编号有时落在多行公式的最后一行。若前一行是矩阵行，版面分段会
+    # 先把它放入上一块；这里只回收“紧贴编号、数学占比高、且横向覆盖当前
+    # 公式中心”的行。条件故意很窄，避免把 (21)/(22) 这样的相邻公式合并。
+    numbered_blocks = [b for b in blocks if b.eq_number is not None and b.lines]
+    for block in numbered_blocks:
+        first = min(block.lines, key=lambda l: l.y0)
+        lead = max(1.0, 1.25 * block.size)
+        right_half = block.x0 + 0.5 * (block.x1 - block.x0)
+        is_lmi_head = bool(re.match(r"^\s*s\.?t\.?(?:\s|$)", block.text, re.I))
+
+        def inside_later_numbered_region(ln: Line) -> bool:
+            """候选行是否落在后一个编号公式的视觉包围盒内。"""
+            return any(
+                other is not block
+                and other.eq_number is not None
+                and other.page == block.page
+                and other.col == block.col
+                and other.y0 > block.y0
+                and other.y0 - 1.0 <= ln.y0
+                and ln.y1 <= other.y1 + 1.0
+                and min(ln.x1, other.x1) > max(ln.x0, other.x0) + 2.0
+                for other in blocks
+            )
+
+        candidates: list[Line] = []
+        for ln in lines:
+            if ln in block.lines or ln.in_figure or ln.cls != first.cls:
+                continue
+            if ln.y1 > first.y0 + 1.0 or ln.y0 < first.y0 - 5.5 * lead:
+                continue
+            if EQ_NUMBER_RE.search(ln.text):
+                continue  # 带自己编号的相邻公式不能被当前公式吸收
+            if ln.math < 0.18 or _prosey(ln):
+                continue
+            short_formula_continuation = ln.math >= 0.35 and len(ln.text.strip()) <= 40 and ln.x1 > block.x0 - 3
+            if (ln.x0 > block.x0 + 12 and ln.math < 0.6 and not is_lmi_head) or (ln.x1 < right_half and not short_formula_continuation):
+                continue
+            owner = next((o for o in blocks if o is not block and ln in o.lines), None)
+            reclaim_from_lmi_owner = bool(
+                is_lmi_head
+                and owner is not None
+                and owner.eq_number is not None
+                and owner.lines
+                and ln in owner.lines
+                and ln.math >= 0.5
+                and any(EQ_NUMBER_RE.search(prev.text) and prev.y1 < ln.y0 for prev in owner.lines)
+                and all(not EQ_NUMBER_RE.search(suffix.text) for suffix in owner.lines[owner.lines.index(ln):])
+            )
+            if owner is not None and owner.eq_number is not None:
+                # 后一个编号公式已经拥有这行时，不能再因为横坐标相近而把
+                # 它复制进当前公式。此前的 12pt 容差会把 (23) 矩阵的最后
+                # 一行吸进 (22)，造成上下两个公式重复显示；LMI 的特殊
+                # “从上一块回收矩阵首行”仍由 reclaim_from_lmi_owner 保留。
+                if not reclaim_from_lmi_owner:
+                    continue
+            if inside_later_numbered_region(ln) and not reclaim_from_lmi_owner:
+                continue
+            # 若当前块前面已经有一个编号公式，其起始行就在候选行之后，
+            # 候选行更可能是那个公式的上半部分，而不是当前编号公式的前缀。
+            # 这能阻止公式 (23) 的矩阵首行被误吸到紧随其后的 (24)。
+            previous = [
+                o for o in numbered_blocks
+                if o is not block and o.lines and o.col == block.col and o.y0 < block.y0
+                and ln.y1 >= o.y0 - 2.0 * lead and ln.y1 <= o.y1 + 1.0
+                and min(o.x1, ln.x1) > max(o.x0, ln.x0) + 2.0
+            ]
+            if previous and not reclaim_from_lmi_owner:
+                continue
+            candidates.append(ln)
+        # 公式编号有时位于分式右侧，文字层会把分母/矩阵底行（例如单独的
+        # ``2``）排到编号之后。短的高数学比例行若紧贴公式尾部，仍应属于
+        # 当前公式；自然语言行不会通过这些条件。
+        suffix_candidates: list[Line] = []
+        last = max(block.lines, key=lambda l: l.y1)
+        for ln in lines:
+            if ln in block.lines or ln in candidates or ln.in_figure or ln.cls != first.cls:
+                continue
+            if ln.y0 < last.y1 - 1.0 or ln.y0 > last.y1 + 3.0 * lead:
+                continue
+            if (EQ_NUMBER_RE.search(ln.text) or ln.math < 0.35 or _prosey(ln) or len(ln.text.strip()) > 40
+                    or re.match(r"^\s*(?:where|which|and|with|thus|because|for)\b", ln.text, re.I)):
+                continue
+            horizontal_gap = max(block.x0 - ln.x1, ln.x0 - block.x1, 0.0)
+            if horizontal_gap > 24.0 and min(block.x1, ln.x1) <= max(block.x0, ln.x0):
+                continue
+            owner = next((o for o in blocks if o is not block and ln in o.lines), None)
+            if owner is not None and owner.eq_number is not None:
+                continue
+            if inside_later_numbered_region(ln):
+                continue
+            if ln.baseline > last.baseline and prose_between(last, ln):
+                continue
+            suffix_candidates.append(ln)
+        if not candidates and not suffix_candidates:
+            continue
+        chosen = sorted(candidates + suffix_candidates, key=lambda l: l.y0)
+        for other in blocks:
+            if other is block or not other.lines:
+                continue
+            kept_other = [ln for ln in other.lines if ln not in chosen]
+            if len(kept_other) != len(other.lines) and kept_other:
+                refresh(other, kept_other)
+        refresh(block, sorted(chosen + list(block.lines), key=lambda l: (l.y0, l.x0)))
+    blocks[:] = [b for b in blocks if b.lines]
+    taken = {id(ln) for b in blocks for ln in b.lines}
+
+    i = 0
+    while i + 1 < len(blocks):
+        prev, nxt = blocks[i], blocks[i + 1]
+        if prev.eq_number is None or nxt.eq_number is None or not prev.lines or not nxt.lines:
+            i += 1
+            continue
+        if prev.col != nxt.col or min(prev.x1, nxt.x1) <= max(prev.x0, nxt.x0):
+            i += 1
+            continue
+        # 只比较两个块的边界行：上一块的末行与下一块的首两行。
+        # 同一个约束在两条相邻公式中合法重复时，不能因为全文相等就把
+        # 上一块中间的行删除；真正的 PDF 重复通常正好发生在块交界处。
+        prev_boundary = prev.lines[-2:]
+        next_boundary = {line_key(l.text) for l in nxt.lines[:2] if line_key(l.text)}
+        duplicate = [
+            l for l in prev_boundary
+            if line_key(l.text) in next_boundary and not EQ_NUMBER_RE.search(l.text)
+        ]
+        if duplicate and len(duplicate) < len(prev.lines):
+            kept = [l for l in prev.lines if l not in duplicate]
+            refresh(prev, kept)
+        elif duplicate and len(duplicate) == len(prev.lines):
+            blocks.pop(i)
+            continue
+        i += 1
     return [l for l in lines if id(l) not in taken], blocks
 
 
@@ -1717,7 +2107,9 @@ def _next_word_fits(prev: Line, ln: Line, right: float) -> bool:
     return prev.x1 + (len(words[0]) + 1) * avg <= right + 1.0
 
 
-def segment_paragraphs(lines: list[Line], page_no: int, body: float, *, in_references: bool = False) -> list[Block]:
+def segment_paragraphs(lines: list[Line], page_no: int, body: float, *, in_references: bool = False,
+                       split_lists: bool = True,
+                       protected_regions: list[tuple[float, float, float, float]] | None = None) -> list[Block]:
     """按阅读顺序排好的行切段落。公式行成组为 formula；标题行独立；图注独立。"""
     if not lines:
         return []
@@ -1750,7 +2142,7 @@ def segment_paragraphs(lines: list[Line], page_no: int, body: float, *, in_refer
         if blk.role == "heading" and blk.kind == "paragraph" and len(cur) <= 3 and len(blk.text) <= 160:
             blk.heading_hint = True  # 视觉划分说这是小节标题（哪怕字体、大小规则认不出来）
             blk.run_in = None
-        elif blk.role in ("caption", "figure", "table", "formula"):
+        elif blk.role in ("caption", "figure", "table", "formula", "footnote"):
             pass  # 视觉划分说这不是标题：规则不再猜
         elif (
             len(cur) == 2 and blk.kind == "paragraph" and (blk.bold >= 0.85 or all(_in_heading_font(l_) for l_ in cur)) and NUMBERED_HEAD_RE.match(cur[0].text) and blk.size >= body * 1.0
@@ -1794,6 +2186,8 @@ def segment_paragraphs(lines: list[Line], page_no: int, body: float, *, in_refer
             )
             if ln.region != prev.region:
                 brk = True  # 视觉划分里不同的区域永远是不同的块
+            elif (ln.role == "caption") != (prev.role == "caption"):
+                brk = True  # 浮动图/表题注与同一基线旁的正文不能互相吞并
             elif id(ln) in step_ids or (id(prev) in step_ids and is_math != prev_math and False):
                 brk = True  # 伪代码：每个“N:”步骤一块
             elif ln.region >= 0 and ln.role == "formula":
@@ -1818,6 +2212,16 @@ def segment_paragraphs(lines: list[Line], page_no: int, body: float, *, in_refer
                 brk = True
             elif in_references and cur and ln.x0 - cur[0].x0 > 0.5 * ln.size and not REF_START_RE.match(ln.text) and dy < 1.6 * lead:
                 brk = False  # 悬挂缩进：参考文献第一行顶格、折下来的行缩进，缩进的行一定是上一条的续行
+            elif (
+                in_references and cur and ln.x0 - min(l.x0 for l in cur) <= 0.25 * ln.size
+                and prev.text.rstrip().endswith(TERMINAL)
+                and _YEAR_IN_ENTRY.search(" ".join(l.text for l in cur))
+                and not REF_START_RE.match(ln.text)
+            ):
+                # 无编号/无明显作者模式的参考文献也要按“顶格新条目、
+                # 缩进续行”处理。恢复这一条通用边界，避免上一条文献的
+                # 悬挂续行规则把相邻的作者-年份条目吞成一个块。
+                brk = True
             elif numbered_refs:
                 # 编号的参考文献（[1] … / 1. …）：只有以编号开头的行才是新条目，其余都是上一条折下来的续行
                 # （“Proc. IEEE Int.” 换行后 “Conf. Robot. Automat.” 以大写开头、上一行以句号结尾，按普通段落规则会被切开）
@@ -1831,7 +2235,12 @@ def segment_paragraphs(lines: list[Line], page_no: int, body: float, *, in_refer
                 brk = True
             elif is_math and prev_math:
                 brk = dy > 1.9 * lead  # 分式/上下标的多行碎片属于同一个公式
-            elif dy > 1.55 * lead or dy < -0.2 * lead:
+            # Paragraphs in many two-column PDFs use only a modest extra
+            # baseline gap (around 1.4x the normal leading), not a full blank
+            # line.  Treat a terminal line followed by that visual gap as a
+            # paragraph boundary; otherwise separate paragraphs are silently
+            # fused whenever the publisher uses tight vertical spacing.
+            elif dy > 1.35 * lead or dy < -0.2 * lead:
                 brk = True
             elif abs(ln.size - prev.size) / max(prev.size, 1) > 0.18:
                 brk = True
@@ -1842,7 +2251,20 @@ def segment_paragraphs(lines: list[Line], page_no: int, body: float, *, in_refer
             elif ln.x0 - min(l.x0 for l in cur) > 0.8 * ln.size and (prev.text.endswith(TERMINAL) or prev.x1 < max(l.x1 for l in cur) - 3 * prev.size):
                 # 首行缩进：以“这一段自己的左边”为基准，不是整页最左边——比正文缩进一块的摘要、引文块不能每一行都算新段落
                 brk = True
-            elif prev.x1 < right - 4.5 * prev.size and prev.text.endswith(TERMINAL) and ln.text[:1].isupper() and _next_word_fits(prev, ln, right):
+            elif (
+                prev.x1 < right - 4.5 * prev.size
+                # 行尾的分号/冒号通常表示句子还在继续，不能因为下一行
+                # 的首词是大写就把同一段拆开。只有强句末标点才参与
+                # “短行 + 下一词放得下 = 段尾”的判断。
+                and prev.text.rstrip().endswith((".", "?", "!", "。", "？", "！"))
+                and ln.text[:1].isupper()
+                and _next_word_fits(prev, ln, right)
+                # 句末标点本身不是段落边界：摘要和双栏正文里，上一行
+                # 经常只是刚好在列尾结束，下一行仍是同一段且保持同一
+                # 左边界。只有下一行有明确首行缩进时，才用这条规则
+                # 补出“没有空行但有缩进”的真实段落边界。
+                and ln.x0 - min(l.x0 for l in cur) > 0.65 * ln.size
+            ):
                 brk = True  # 上一行明显未写满且句末（下一行的第一个词放得下，没放上来才说明是段尾；右边不齐的文字里，放不下的词只好折到下一行）
             elif (
                 (prev.x1 - prev.x0) < 0.72 * (ln.x1 - ln.x0) and (ln.x1 - ln.x0) > 150
@@ -1854,6 +2276,39 @@ def segment_paragraphs(lines: list[Line], page_no: int, body: float, *, in_refer
         cur.append(ln)
         prev_prev, prev = prev, ln
     finish()
+    # 两栏排版里并排的表格/图片说明有时会被文字层按基线交错合成一个块，
+    # 结果就是“Table 3 … Table 4 …”或“Fig. 4 … Fig. 5 …”互相插入。
+    # 只对已经确认是 caption 且存在明显水平列簇的块拆分；普通正文和
+    # 单个跨栏图注保持原样，避免把正常换行误当成两个段落。
+    separated: list[Block] = []
+    for block in blocks:
+        if block.kind != "caption" or len(block.lines) < 4:
+            separated.append(block)
+            continue
+        ordered = sorted(block.lines, key=lambda line: line.x0)
+        groups: list[list[Line]] = []
+        centers: list[float] = []
+        threshold = max(36.0, body * 3.5)
+        for line in ordered:
+            if not groups or line.x0 - centers[-1] > threshold:
+                groups.append([line])
+                centers.append(line.x0)
+            else:
+                groups[-1].append(line)
+                centers[-1] = sum(item.x0 for item in groups[-1]) / len(groups[-1])
+        if len(groups) < 2 or min(len(group) for group in groups) < 2:
+            separated.append(block)
+            continue
+        # 只有列间上下范围重叠时才认为是并排对象；上下堆叠的两个图注
+        # 仍按原来的阅读顺序保留。
+        y_ranges = [(min(item.y0 for item in group), max(item.y1 for item in group)) for group in groups]
+        overlap = min(r[1] for r in y_ranges) - max(r[0] for r in y_ranges)
+        if overlap <= 0:
+            separated.append(block)
+            continue
+        for group in groups:
+            separated.append(_make_block(sorted(group, key=lambda line: line.baseline), page_no, body))
+    blocks = separated
     # 把公式块按位置插回阅读顺序
     for eb in sorted(eq_blocks, key=lambda b: b.y0):
         idx = next((i for i, b in enumerate(blocks) if (b.col == eb.col or b.col == "F" or eb.col == "F") and b.y0 > eb.y0 + 0.5 * (eb.y1 - eb.y0) * 0), None)
@@ -1861,7 +2316,80 @@ def segment_paragraphs(lines: list[Line], page_no: int, body: float, *, in_refer
             blocks.append(eb)
         else:
             blocks.insert(idx, eb)
-    return blocks
+    # 定义/证明里的长公式有时跨过“数学比例”阈值：上一行仍被判成正文，
+    # 下一行却单独变成无编号 formula。若上一行以等号或运算连接符结束，
+    # 这不是一个新的显示公式，而是同一句话的继续；合回正文后，行内公式
+    # 统一由 math_runs 处理，避免出现“正文一遍 + 公式块再一遍”的重复显示。
+    joined: list[Block] = []
+    for block in blocks:
+        if block.kind == "formula" and block.eq_number is None and block.role != "formula" and block.lines and joined:
+            prev = joined[-1]
+            tail = prev.text.rstrip()
+            gap = block.y0 - prev.y1
+            same_column = prev.col == block.col or prev.col == "F" or block.col == "F"
+            continues = bool(re.search(r"(?:=|≤|≥|<|>|≈|≡|∈|→|[,;:+\-×/]|\b(?:and|or))$", tail, re.I))
+            if prev.kind == "paragraph" and prev.role != "formula" and same_column and -1.0 <= gap <= 2.2 * max(body, block.size) and continues:
+                prev.lines = list(prev.lines or []) + list(block.lines)
+                prev.nlines = len(prev.lines)
+                prev.y1 = max(prev.y1, block.y1)
+                prev.x0 = min(prev.x0, block.x0)
+                prev.x1 = max(prev.x1, block.x1)
+                prev.text = clean_text(f"{prev.text} {block.text}")
+                continue
+        joined.append(block)
+    blocks = joined
+    # 分式分母/矩阵元素偶尔会从编号公式块漏到下一段的开头，形成
+    # ``2 where ...`` 这类伪正文。只有在紧跟带编号公式、且数字后立即
+    # 是自然语言连接词时清理，避免改动正常的编号段落或参考文献。
+    for i, block in enumerate(blocks):
+        if block.kind != "paragraph" or i == 0:
+            continue
+        prev_block = next((candidate for candidate in reversed(blocks[:i])
+                           if candidate.kind == "formula" and candidate.eq_number is not None
+                           and candidate.page == block.page
+                           and min(candidate.x1, block.x1) > max(candidate.x0, block.x0) + 2.0
+                           and block.y0 - candidate.y1 <= 3.5 * max(body, block.size)), None)
+        if prev_block is None:
+            continue
+        block.text = re.sub(r"^\s*\d+\s+(?=(?:where|which|and|with|because|thus|for)\b)", "", block.text, count=1, flags=re.I)
+    # PDF 文字层有时把同一行里的多个项目符号合并进一个段落；在这里拆开，
+    # 让后续翻译、引用定位和列表排版都以独立段落为单位。
+    protected_regions = protected_regions or []
+
+    def in_protected_region(block: Block) -> bool:
+        """只保护真正位于提示词/算法文本框内的块，不影响同页普通列表。"""
+        if not protected_regions:
+            return False
+        area = max(1.0, block.width * max(1.0, block.y1 - block.y0))
+        for x0, y0, x1, y1 in protected_regions:
+            overlap = max(0.0, min(block.x1, x1) - max(block.x0, x0)) * max(0.0, min(block.y1, y1) - max(block.y0, y0))
+            if overlap >= 0.60 * area:
+                return True
+        return False
+
+    split_blocks: list[Block] = []
+    for block in blocks:
+        # 填充文本框（prompt/算法/定义）里的“1.”、“2.”是内容本身，且必须
+        # 保留硬换行；只跳过真正落在保护区域内的块，不能因为同页有一个
+        # 文本框就关闭整页的普通列表拆分。
+        pieces = split_bullet_text(block.text) if split_lists and block.kind == "paragraph" and not in_protected_region(block) else [block.text]
+        if len(pieces) == 1:
+            split_blocks.append(block)
+            continue
+        for piece_index, piece in enumerate(pieces):
+            clone = Block(
+                block.page, block.x0, block.y0, block.x1, block.y1, piece, block.size, block.bold,
+                block.nlines, block.col, block.kind, block.level, block.run_in, block.eq_number,
+                block.lines, block.heading_hint, block.ref_page, block.role, block.cont, block.preserve_lines,
+            )
+            # split_bullet_text 返回的后续列表项并不包含原来的 run-in 标签，
+            # 例如 ``Tasks. ... • A ... • B ...``。如果把 ``run_in`` 原样复制
+            # 到每个克隆块，组装阶段会把 ``Tasks.`` 再加到每一项前面，造成
+            # 重复标题和错误段落。只有首块保留 run-in。
+            if piece_index:
+                clone.run_in = None
+            split_blocks.append(clone)
+    return split_blocks
 
 
 _PROSE_WORD = re.compile(r"[A-Za-z]{3,}")
@@ -1971,7 +2499,9 @@ def _make_block(lines: list[Line], page_no: int, body: float) -> Block:
         page_no, min(l.x0 for l in lines), min(l.y0 for l in lines), max(l.x1 for l in lines), max(l.y1 for l in lines),
         text, size, bold, len(lines), lines[0].cls, lines=lines, role=lines[0].role,
     )
-    if lines[0].role == "formula" and len(text) <= 500:
+    if lines[0].role == "footnote":
+        blk.kind = "footnote"
+    elif lines[0].role == "formula" and len(text) <= 500:
         blk.kind = "formula"  # 视觉划分说这是一个公式区域：整块当公式，不管字体判断
         m = EQ_NUMBER_RE.search(text)
         if m:

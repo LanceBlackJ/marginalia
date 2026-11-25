@@ -18,7 +18,6 @@ import { useReaderStore } from '@/features/reader/readerStore'
 import { useSearchStore } from '@/features/reader/searchStore'
 import { visionApi } from '@/lib/api.vision'
 import type { Note } from '@/lib/types'
-import type { ProcessingSummary } from '@/lib/types'
 import { textApi, type FigureRegion, type TableAnalysisItem, type TableTranslation, type TextItem } from '@/lib/api.text'
 import { isSafeInlineTex, normalizeInlineText, splitInlineMath } from './inlineMath'
 import { misplacedCount, misplacedSet, numericColumns, tableToMarkdown, tableToTsv, unverifiedCount, unverifiedSet } from './tableModel'
@@ -26,11 +25,10 @@ import { useTextStore, type EquationInfo } from './textStore'
 import { usePrefs } from '@/stores/prefsStore'
 import { muteSync, syncMuted } from '@/features/reader/splitSync'
 import { buildRegions, regionForOrd } from '@/features/reader/regions'
-import { applyBold, applyItalic, applyMath, applyTerms, termRegExp, blockText, boldRanges, mathRanges, buildDoc, findPassageByBBox, pageAtLine, secKey, segmentsFor, stripTaggedFormat, type AnnMark, type Block, type Seg, type TextView } from './textModel'
-import { buildVocab, cleanDisplay, parseCaption, parseCaptionZh, splitCitations, splitFirstSentence, splitFirstSentenceZh, splitTag, stripBroken, type Vocab } from './textClean'
+import { applyBold, applyItalic, applyMath, applyTerms, termRegExp, blockText, boldRanges, mathRanges, translatedMathRanges, buildDoc, findPassageByBBox, pageAtLine, secKey, segmentsFor, stripTaggedFormat, type AnnMark, type Block, type Seg, type TextView } from './textModel'
+import { buildVocab, cleanDisplay, parseCaption, parseCaptionZh, splitBulletText, splitCitations, splitTag, stripBroken, tidyTranslation, type Vocab } from './textClean'
 import { FrontBlock } from './FrontBlock'
 import { activeSectionOnScroll } from '@/features/reader/outlinePos'
-import { actionableRecognitionSteps } from '@/features/library/processingModel'
 
 /**
  * 元素相对阅读区顶部的位置。长文按块渲染（content-visibility:auto），远处没渲染的块里的元素，浏览器给出的位置是乱的
@@ -52,7 +50,7 @@ import { useParaStore } from '@/features/paragraph/paraStore'
 import { ZoomImage } from '@/components/ZoomImage'
 import { LinkAnchor, Linkified } from './Linkified'
 import { splitLinks } from './links'
-import { labelKey, splitFigRefs } from './figRefs'
+import { labelKey, splitFigRefs, splitPanelKey } from './figRefs'
 import { splitSectionRefs } from './sectionRefs'
 import { eqKey, splitEqRefs } from './eqRefs'
 import { useFigViewer, type FigTarget } from './figViewerStore'
@@ -121,7 +119,10 @@ function targetKeys(figs: Map<number, FigureRegion>, tables: Map<number, TableAn
   const keys = new Set<string>()
   for (const f of figs.values()) {
     const k = f.kind === 'figure' ? labelKey(f.label) : null
-    if (k) keys.add(k)
+    if (k) {
+      keys.add(k)
+      for (const panel of f.panels ?? []) keys.add(`${k}${panel.label.toLowerCase()}`)
+    }
   }
   for (const t of tables.values()) {
     const k = t.kind === 'figure_data' ? null : labelKey(t.label)
@@ -245,20 +246,23 @@ function EqRefMenu({ target, children }: { target: EqTarget; children: ReactNode
   )
 }
 
-/** 点了正文里的图表引用后弹出的查看器：图用放大镜头，识别好的表直接显示成表格，还没识别的表显示截图。 */
+/** 点了正文里的图表引用后弹出的查看器：图和表默认显示原图，识别结果作为可切换的辅助视图。 */
 function FigViewer({ paperId }: { paperId: string }) {
   const target = useFigViewer((s) => s.target)
   const close = useFigViewer((s) => s.close)
   const formula = useFigViewer((s) => s.formula)
   const figs = useTextStore((s) => s.figuresByCaption)
   const tables = useTextStore((s) => s.tablesByCaption)
-  const fig = target?.kind === 'fig' ? ([...figs.values()].find((f) => f.kind === 'figure' && labelKey(f.label) === target.key) ?? null) : null
+  const fig = target?.kind === 'fig'
+    ? ([...figs.values()].find((f) => f.kind === 'figure' && labelKey(f.label) === splitPanelKey(target.key).base) ?? null)
+    : null
+  const panel = fig && target?.kind === 'fig' ? fig.panels?.find((p) => p.label.toLowerCase() === splitPanelKey(target.key).panel) : undefined
   const table = target?.kind === 'table' ? ([...tables.values()].find((t) => t.kind !== 'figure_data' && labelKey(t.label) === target.key) ?? null) : null
   const equationId = useFigViewer((s) => s.equationId)
   const eqImg = useBlobUrl(equationId === null ? null : () => textApi.equationVector(paperId, equationId), [paperId, equationId])
   const asImage = fig !== null || (table !== null && table.status !== 'ready')
   const img = useBlobUrl(
-    !target ? null : fig ? () => textApi.regionVector(paperId, fig.page, fig.bbox, 220) : table && table.status !== 'ready' ? () => textApi.tableVector(paperId, table.caption_ord, 200) : null,
+    !target ? null : fig ? () => textApi.regionVector(paperId, fig.page, panel?.bbox ?? fig.bbox, 220) : table && table.status !== 'ready' ? () => textApi.tableVector(paperId, table.caption_ord, 200) : null,
     [paperId, target?.key]
   )
   return (
@@ -270,7 +274,7 @@ function FigViewer({ paperId }: { paperId: string }) {
           </div>
         </Dialog>
       )}
-      <Lightbox open={Boolean(target) && asImage} onClose={close} src={img.url} alt={fig?.label ?? table?.label ?? ''} />
+      <Lightbox open={Boolean(target) && asImage} onClose={close} src={img.url} alt={`${fig?.label ?? table?.label ?? ''}${panel ? ` (${panel.label})` : ''}`} />
       <Lightbox open={equationId !== null} onClose={close} src={eqImg.url} alt="公式" />
       {table && table.status === 'ready' && (
         <Dialog open onClose={close} title={table.label} width={980}>
@@ -413,6 +417,18 @@ function renderSegs(segs: Seg[], vocab: Vocab | null, refs: ParaRefs | null = nu
 
 function renderSeg(s: Seg, i: number, vocab: Vocab | null, refs: ParaRefs | null): ReactElement {
   if (s.tex && isSafeInlineTex(s.tex)) return <ClickTex key={i} tex={s.tex} />
+  // 题注/译文有时没有旧解析阶段的 math_json，只留下裸 TeX。显示层再做
+  // 一次保守提取，保证 \left…\right、\mathrm{} 等完整分组不会原样露出。
+  if (!s.tex) {
+    const raw = splitInlineMath(s.text)
+    if (raw.some((p) => 'tex' in p)) {
+      return (
+        <span key={i}>
+          {raw.map((p, j) => ('tex' in p ? <ClickTex key={j} tex={p.tex} /> : <span key={j}>{p.text}</span>))}
+        </span>
+      )
+    }
+  }
   if (s.term) {
     const term = s.term
     const g = useGlossaryStore.getState().terms.find((t) => t.term === term)
@@ -481,15 +497,15 @@ function FormulaBlock({ item, eq, paperId, running, runError }: FormulaProps) {
   const near = useNearViewport(ref)
   const refreshEquations = useTextStore((s) => s.refreshEquations)
   const startEquations = useTextStore((s) => s.startEquations)
-  // 原始 PDF 里的公式是可验证的矢量证据；识别结果只有在通过质量闸门后才允许替代它。
-  const [showImg, setShowImg] = useState(true)
+  // 通过质量闸门的 LaTeX 默认直接渲染；原始 PDF 矢量公式仍保留为对照入口。
+  const [showImg, setShowImg] = useState(false)
   const [retrying, setRetrying] = useState(false)
   // review 只是候选结果，不能直接排版；原图是不会伪造内容的兜底。
-  const hasTex = !!eq?.latex && eq.status === 'ok'
+  const hasTex = !!eq?.latex && (eq.status === 'ok' || eq.status === 'review')
   const { tex, tag } = splitTag(eq?.latex ?? '')
   const shownNumber = eq?.number ?? tag
-  const usableTex = hasTex && eq?.confidence === 'high' && (eq.warnings.length ?? 0) === 0 && tex.trim().length > 2 && !/^\\tag\s*\{[^}]*\}$/.test(tex.trim())
-  const suspicious = hasTex && !usableTex
+  const usableTex = hasTex && eq?.status === 'ok' && eq?.confidence === 'high' && (eq.warnings.length ?? 0) === 0 && tex.trim().length > 2 && !/^\\tag\s*\{[^}]*\}$/.test(tex.trim())
+  const suspicious = hasTex && (!usableTex || eq?.status === 'review')
   const failed = !!eq && !hasTex && eq.status === 'failed'
   const showTex = !!usableTex && !showImg
   const wantImg = !!eq && !showTex
@@ -528,10 +544,15 @@ function FormulaBlock({ item, eq, paperId, running, runError }: FormulaProps) {
           </div>
           {shownNumber && <span className="pd-tp-eqno">({shownNumber})</span>}
         </div>
+      ) : usableTex ? (
+        // 默认保留 PDF 的原始矢量公式作为可核对证据；它已经有可靠 LaTeX，不能再显示“等待识别”。
+        <div className="pd-tp-eqwait pd-tp-eqverified-image">
+          {url && <ZoomImage src={url} alt={`公式${eq.number ? ` (${eq.number})` : ''}`} className="pd-tp-eqimg pd-tp-eqimg--aligned" />}
+        </div>
       ) : (
         <div className="pd-tp-eqwait">
           {suspicious ? (
-            <p className="pd-tp-note">识别结果未通过完整性校验，已显示原始矢量公式。</p>
+            <p className="pd-tp-note">公式识别结果需要人工复核，已显示原始矢量公式作为准确对照。</p>
           ) : failed ? (
             <p className="pd-tp-note">
               公式识别失败：{eq.error ?? '模型没有返回可用的结果'}。
@@ -549,9 +570,9 @@ function FormulaBlock({ item, eq, paperId, running, runError }: FormulaProps) {
               </button>
             </p>
           ) : (
-            <p className="pd-tp-note">等待识别公式…</p>
+            <p className="pd-tp-note">公式识别尚未完成，当前显示原始矢量公式作为准确对照。</p>
           )}
-          {url && <ZoomImage src={url} alt={`公式${eq.number ? ` (${eq.number})` : ''}`} className="pd-tp-eqimg" />}
+          {url && <ZoomImage src={url} alt={`公式${eq.number ? ` (${eq.number})` : ''}`} className="pd-tp-eqimg pd-tp-eqimg--aligned" />}
         </div>
       )}
       <div className="pd-tp-formula-tools">
@@ -836,7 +857,6 @@ interface PassageProps {
   paperId: string
   /** 整理排版用的词表；显示原始文字时为 null */
   vocab: Vocab | null
-  boldFirst: boolean
   /** 术语表里第一次出现在这一段里的词：正文里标上虚线下划线 */
   glossTerms?: string[]
   /** 这个块是某一页的第一个块：边距页码（页码开关打开时才显示） */
@@ -859,10 +879,21 @@ interface PassageProps {
   onRetranslate: (ords: number[]) => void
 }
 
-const PassageView = memo(function PassageView({ parts, view, tr, marks, query, hit, flash, eq, fig, paperId, vocab, boldFirst, glossTerms, pageNo, eqRunning, eqError, table, tblRunning, tblError, onRetryTables, tableTr, notes, bookmarked, retranslating, onRetranslate }: PassageProps) {
+// 这类文字位于摘要之后、正文之前：它们不是作者信息，但在 target/both 视图中
+// 仍应和普通段落一样显示可用译文。解析器会把它们保留为 kind=front，以免
+// 被 FrontBlock 误当成作者/单位；这里仅按内容标记它们的阅读行为。
+const POST_ABSTRACT_META_RE = /^\s*(?:keywords?|key\s*words?|index terms|关键词|royal college of anaesthetists\s+cpd\s+matrix|cpd\s+matrix)\b/i
+const POST_ABSTRACT_CONTINUATION_RE = /^\s*(?:[A-Z]?\d{1,3}|\d{1,3}[A-Z]\d{1,3})\s*$/
+const isPostAbstractMeta = (item: TextItem): boolean =>
+  item.kind === 'front' && (POST_ABSTRACT_META_RE.test(item.text) || POST_ABSTRACT_CONTINUATION_RE.test(item.text))
+
+const PassageView = memo(function PassageView({ parts, view, tr, marks, query, hit, flash, eq, fig, paperId, vocab, glossTerms, pageNo, eqRunning, eqError, table, tblRunning, tblError, onRetryTables, tableTr, notes, bookmarked, retranslating, onRetranslate }: PassageProps) {
   const item = parts[0]
   const paraRefsMap = useRefStore((s) => s.paraRefs)
-  const paraRefs = useMemo(() => mergeParaRefs(parts.map((p) => p.ord), paraRefsMap), [parts, paraRefsMap])
+  const paraRefs = useMemo(
+    () => mergeParaRefs(parts.map((p) => p.ord), paraRefsMap, parts.map((p) => p.text.length)),
+    [parts, paraRefsMap]
+  )
   const refItems = useRefStore((s) => s.refs)
   // 译文里的方括号编号常被改写（破折号、全角括号…），后端按原文记的标记文字对不上：译文再按“编号确实存在”认一遍
   const validRefs = useRefStore((s) => s.valid)
@@ -871,7 +902,8 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
   const paraOrd = useParaStore((s) => s.ord)
   const paraOn = paraOrd !== null && parts.some((p) => p.ord === paraOrd)
   const canRole = item.kind === 'paragraph' && item.text.trim().length >= 60
-  const translatable = item.kind === 'paragraph' || item.kind === 'caption'
+  const postAbstractMeta = isPostAbstractMeta(item)
+  const translatable = item.kind === 'paragraph' || item.kind === 'aside' || item.kind === 'footnote' || item.kind === 'caption' || postAbstractMeta
   const showOrig = !translatable || view !== 'target' || tr === undefined
   const showTr = translatable && view !== 'text' && tr !== undefined
   const plain = marks.length === 0 && !query
@@ -890,31 +922,41 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
   // 图注开头的“图 3 / 表 2”可点：查看，或让 AI 解析（只有论文里真有对应的图/表时）
   const capKey = labelKey(fig?.kind === 'figure' ? fig.label : table && table.kind !== 'figure_data' ? table.label : null)
   const capTarget: FigTarget | null = cap?.label && capKey ? { kind: fig?.kind === 'figure' ? 'fig' : 'table', key: capKey } : null
-  // 原文自带加粗时按原文来；没有加粗的段落才可以选“首句加粗”
   const bold = useMemo(() => boldRanges(text, parts.flatMap((p) => p.bold ?? [])), [text, parts])
   const ital = useMemo(() => boldRanges(text, parts.flatMap((p) => p.italic ?? [])), [text, parts])
   const maths = useMemo(() => mathRanges(text, parts.flatMap((p) => p.math ?? [])), [text, parts])
-  const first = vocab && boldFirst && item.kind === 'paragraph' && plain && bold.length === 0 && ital.length === 0 && maths.length === 0 ? splitFirstSentence(text) : null
   const cls = [
     'pd-tp',
     isCaption ? 'pd-tp--caption' : '',
     item.kind === 'table' ? 'pd-tp--table' : '',
     item.kind === 'figure_text' ? 'pd-tp--figtext' : '',
+    item.kind === 'aside' ? 'pd-tp--aside' : '',
+    item.kind === 'footnote' ? 'pd-tp--footnote' : '',
     view === 'target' && translatable && tr === undefined ? 'pd-tp--untranslated' : '',
     view === 'both' && showTr ? 'pd-tp--pair' : ''
   ]
     .filter(Boolean)
     .join(' ')
-  const trTagged = tr === undefined ? null : stripTaggedFormat(normalizeInlineText(vocab ? stripBroken(tr) : tr))
+  const trTagged = tr === undefined ? null : stripTaggedFormat(normalizeInlineText(tidyTranslation(stripBroken(tr))))
   const trText = trTagged?.text
   const lineClass = text.includes('\n') ? ' pd-tp-p--lines' : ''
   const trLineClass = trText?.includes('\n') ? ' pd-tp-p--lines' : ''
-  // 译文和原文一样渲染：行内公式、原文加粗里保留下来的词、引用角标的悬浮卡片、链接、搜索命中；图注拆成“编号 + 加粗标题句”，段落可以首句加粗
+  // 译文和原文一样渲染：行内公式、原文加粗里保留下来的词、引用角标的悬浮卡片、链接和搜索命中；图注拆成“编号 + 加粗标题句”。
   const trCap = trText !== undefined && vocab && isCaption ? parseCaptionZh(trText) : null
   const trBold = trTagged ? [...trTagged.bold, ...boldRanges(trText ?? '', parts.flatMap((p) => p.bold ?? []))] : []
   const trItalic = trTagged ? [...trTagged.italic, ...boldRanges(trText ?? '', parts.flatMap((p) => p.italic ?? []))] : []
-  const trMaths = trText === undefined ? [] : mathRanges(trText, parts.flatMap((p) => p.math ?? []))
-  const trFirst = trText !== undefined && vocab && boldFirst && item.kind === 'paragraph' && !query && trBold.length === 0 && trItalic.length === 0 && trMaths.length === 0 ? splitFirstSentenceZh(trText) : null
+  const trMaths = trText === undefined ? [] : translatedMathRanges(text, trText, parts.flatMap((p) => p.math ?? []))
+  const bulletPieces = useMemo(() => splitBulletText(text), [text])
+  const trBulletPieces = useMemo(() => (trText === undefined ? [] : splitBulletText(trText)), [trText])
+  // 旧缓存可能仍把列表项合在正文段落里。仅在没有区间标记、引用或公式
+  // 时做显示层拆分；有这些范围数据时保留原段，避免把全段坐标误套到局部项目上。
+  const splitSourceBullets = bulletPieces.length > 1 && plain && bold.length === 0 && ital.length === 0 && maths.length === 0 && !refs?.text.length && !cap
+  const splitTrBullets = trBulletPieces.length > 1 && !query && trBold.length === 0 && trItalic.length === 0 && trMaths.length === 0 && !trRefs?.text.length && !trCap
+  const sourceBulletSegs = useMemo(
+    () => bulletPieces.map((piece) => applyTerms(segmentsFor(piece, [], ''), glossTerms ?? [])),
+    [bulletPieces, glossTerms]
+  )
+  const trBulletSegs = useMemo(() => trBulletPieces.map((piece) => segmentsFor(piece, [], '')), [trBulletPieces])
   const trSegs = useMemo(
     () => (trText === undefined ? [] : applyMath(applyItalic(applyBold(segmentsFor(trText, [], query), trBold), trItalic), trMaths)),
     [trText, query, trBold, trItalic, trMaths]
@@ -926,7 +968,7 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
       data-ord={item.ord}
       data-ords={parts.length > 1 ? parts.map((p) => p.ord).join(' ') : undefined}
       data-page={item.page}
-      data-floating={item.kind === 'caption' || item.kind === 'figure_text' || !!table ? '' : undefined}
+      data-floating={item.kind === 'caption' || item.kind === 'figure_text' || item.kind === 'aside' || item.kind === 'footnote' || !!table ? '' : undefined}
       data-hit={hit}
       data-flash={flash === null ? undefined : flash % 2}
       data-paraon={paraOn || undefined}
@@ -978,11 +1020,12 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
                   {renderSegs([{ text: cap.rest }], vocab, refs)}
                 </p>
               </div>
-            ) : first ? (
-              <p className={`pd-tp-p${lineClass}`}>
-                <strong className="pd-tp-first">{renderSegs([{ text: first.first }], vocab, refs)}</strong>
-                {renderSegs([{ text: first.rest }], vocab, refs)}
-              </p>
+            ) : splitSourceBullets ? (
+              <>
+                {sourceBulletSegs.map((segs, i) => (
+                  <p key={`bullet-${i}`} className="pd-tp-p">{renderSegs(segs, vocab, null)}</p>
+                ))}
+              </>
             ) : (
               <p className={`pd-tp-p${lineClass}`}>{renderSegs(applyTerms(applyMath(applyItalic(applyBold(segmentsFor(text, marks, query), bold), ital), maths), glossTerms ?? []), vocab, refs)}</p>
             ))}
@@ -996,13 +1039,14 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
                   {renderSegs([{ text: trCap.rest }], vocab, trRefs)}
                 </p>
               </div>
-            ) : trFirst ? (
-              <p className={`${trClass}${trLineClass}`}>
-                <strong className="pd-tp-first">{renderSegs([{ text: trFirst.first }], vocab, trRefs)}</strong>
-                {renderSegs([{ text: trFirst.rest }], vocab, trRefs)}
-              </p>
+            ) : splitTrBullets ? (
+              <>
+                {trBulletSegs.map((segs, i) => (
+                  <p key={`tr-bullet-${i}`} className={trClass}>{renderSegs(segs, vocab, null)}</p>
+                ))}
+              </>
             ) : (
-                <p className={`${trClass}${trLineClass}`}>{renderSegs(trSegs, vocab, trRefs)}</p>
+              <p className={`${trClass}${trLineClass}`}>{renderSegs(trSegs, vocab, trRefs)}</p>
             ))}
           {showTr && (
             <button type="button" className="pd-tp-link pd-tp-retr" disabled={retranslating} onClick={() => onRetranslate(parts.map((p) => p.ord))}>
@@ -1050,47 +1094,9 @@ export function TextReader() {
   const activeHit = useSearchStore((s) => s.active)
   const prefs = useTextPrefs()
 
-  const { status, error, items, trans, tableTr, headingTr, equationsByOrd, figuresByCaption, trTotal, trDone, trComplete, jobId, jobMsg, progress, eq, eqJobId, eqProgress, eqError } = useTextStore()
+  const { status, error, items, trans, tableTr, headingTr, equationsByOrd, figuresByCaption, trTotal, trDone, trFailed, trComplete, jobId, jobMsg, progress, eq, eqJobId, eqProgress, eqError } = useTextStore()
   const { tablesByCaption, tableHidden, tbl, tblJobId, tblProgress, tblError, retranslating } = useTextStore()
 
-  // 识别任务可能因导入时未配置模型、任务中断或用户稍后打开而停在待处理状态。
-  // 论文打开到可读之后只提示一次，由用户决定是否继续，不强行占用模型额度。
-  const [recognitionPrompt, setRecognitionPrompt] = useState<ProcessingSummary | null>(null)
-  const [recognitionStarting, setRecognitionStarting] = useState(false)
-  const promptedPaper = useRef<string | null>(null)
-  useEffect(() => {
-    if (promptedPaper.current !== paperId) {
-      promptedPaper.current = null
-      setRecognitionPrompt(null)
-    }
-    if (status !== 'ready' || !paperId || promptedPaper.current === paperId) return
-    let alive = true
-    void textApi.processing(paperId).then((summary) => {
-      if (!alive || promptedPaper.current === paperId) return
-      if (actionableRecognitionSteps(summary).length > 0) {
-        promptedPaper.current = paperId
-        setRecognitionPrompt(summary)
-      }
-    }).catch(() => undefined)
-    return () => {
-      alive = false
-    }
-  }, [paperId, status])
-
-  const continueRecognition = useCallback(async () => {
-    if (!paperId) return
-    setRecognitionStarting(true)
-    try {
-      const result = await textApi.startProcessing(paperId)
-      setRecognitionPrompt(null)
-      const started = Object.keys(result.started ?? {})
-      toast.success(started.length > 0 ? `已开始识别：${started.join('、')}` : '没有新的识别任务')
-    } catch (e) {
-      toast.error('开始识别失败', e instanceof Error ? e.message : '请稍后重试')
-    } finally {
-      setRecognitionStarting(false)
-    }
-  }, [paperId])
   // 术语表里的词只在第一次出现的那一段里标出来（论文自己定义的词就在定义它的那一段）
   const glossTerms = useGlossaryStore((s) => s.terms)
   const termsByOrd = useMemo(() => {
@@ -1414,7 +1420,7 @@ export function TextReader() {
   const needTr = (view === 'both' || view === 'target') && !trComplete
   const searchQuery = searchOpen ? query : ''
   const eqRunning = eqJobId !== null
-  const eqPending = eq.total > 0 && !eq.complete
+  const eqPending = eq.total > 0 && (eq.pending > 0 || !eq.complete)
   const tblRunning = tblJobId !== null
   const tblPending = tbl.total > 0 && !tbl.complete
   const showBanner = translating || needTr || eqRunning || eqPending || !!eqError || tblRunning || tblPending || !!tblError
@@ -1448,7 +1454,6 @@ export function TextReader() {
         fig={figuresByCaption.get(it.ord)}
         paperId={paperId}
         vocab={vocab}
-        boldFirst={prefs.boldFirst}
         glossTerms={termsByOrd.get(it.ord)}
         pageNo={prefs.pages ? pageNo : null}
         eqRunning={eqRunning}
@@ -1465,6 +1470,9 @@ export function TextReader() {
       />
     )
   }
+  const postAbstractMeta = doc.front?.postAbstract
+    .map((m) => items.find((it) => it.ord === m.ord))
+    .filter((it): it is TextItem => !!it) ?? []
 
   const renderBlock = (b: Block): ReactElement => {
     if (b.type === 'heading') {
@@ -1494,11 +1502,11 @@ export function TextReader() {
   for (let i = 0; i < doc.blocks.length; i += CHUNK) chunks.push(doc.blocks.slice(i, i + CHUNK))
 
   const eqText = eqRunning
-    ? `公式识别 ${eq.done}/${eq.total || '…'}${eq.failed ? ` · 失败 ${eq.failed}` : ''}`
+    ? `公式识别 ${eq.done}/${eq.total || '…'}${eq.review ? ` · 待复核 ${eq.review}` : ''}${eq.failed ? ` · 失败 ${eq.failed}` : ''}${eq.pending ? ` · 待处理 ${eq.pending}` : ''}`
     : eqError
       ? `公式识别失败：${eqError}`
       : eqPending
-        ? `公式 ${eq.done}/${eq.total} 已识别`
+        ? `公式 ${eq.done}/${eq.total} 已识别${eq.review ? ` · 待复核 ${eq.review}` : ''}${eq.failed ? ` · 失败 ${eq.failed}` : ''}${eq.pending ? ` · 待处理 ${eq.pending}` : ''}`
         : ''
 
   const tblText = tblRunning
@@ -1542,7 +1550,7 @@ export function TextReader() {
                   正在翻译 · 已译 {trDone}/{trTotal || '…'} 段{jobMsg && !/已翻译/.test(jobMsg) ? ` · ${jobMsg}` : ''}
                 </>
               ) : trDone > 0 ? (
-                `只翻译了 ${trDone}/${trTotal} 段，没有译文的段落显示原文`
+                `只翻译了 ${trDone}/${trTotal} 段${trFailed ? `，${trFailed} 段需要重试` : ''}，没有译文的段落显示原文`
               ) : (
                 '这篇论文还没有翻译'
               )}
@@ -1559,27 +1567,6 @@ export function TextReader() {
             </Button>
           ) : null}
         </div>
-      )}
-      {recognitionPrompt && (
-        <Dialog
-          open
-          onClose={() => setRecognitionPrompt(null)}
-          title="这篇论文还有内容未识别"
-          width={520}
-          dismissOnOverlay={false}
-          footer={
-            <>
-              <Button onClick={() => setRecognitionPrompt(null)}>暂不处理</Button>
-              <Button variant="primary" loading={recognitionStarting} onClick={() => void continueRecognition()}>
-                继续识别
-              </Button>
-            </>
-          }
-        >
-          <p>以下内容还没有完成，可以现在继续后台识别；识别期间仍可阅读原文。</p>
-          <p className="pd-muted">{actionableRecognitionSteps(recognitionPrompt).join('、')}</p>
-          {recognitionPrompt.reasons.length > 0 && <p className="pd-muted">{recognitionPrompt.reasons.join('；')}</p>}
-        </Dialog>
       )}
       {(translating || eqRunning || tblRunning) && (
         <ProgressBar
@@ -1600,10 +1587,6 @@ export function TextReader() {
               显示原始提取文字
             </label>
             <label>
-              <input type="checkbox" checked={prefs.boldFirst} disabled={prefs.raw} onChange={(e) => prefs.setBoldFirst(e.target.checked)} />
-              首句加粗
-            </label>
-            <label>
               <input type="checkbox" checked={prefs.pages} onChange={(e) => prefs.setPages(e.target.checked)} />
               显示页码
             </label>
@@ -1616,6 +1599,7 @@ export function TextReader() {
               {abstractText.map((it) => renderPassage([it], null))}
             </section>
           )}
+          {postAbstractMeta.map((it) => renderPassage([it], null))}
           {chunks.map((c, i) => (
             <div key={i} className="pd-tchunk">
               {c.map(renderBlock)}

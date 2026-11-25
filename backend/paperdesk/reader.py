@@ -10,6 +10,7 @@ from typing import Iterable
 from .context import AppContext
 from .materials.labels import supp_label_fts
 from .parsing import inline_math
+from .parsing import datablocks
 from .parsing.pdf_text_repair import repair_reference_passages
 from .parsing.pdf_parser import LIGATURES
 from .parsing.layout import clean_caption_text
@@ -39,18 +40,28 @@ def passage_dict(row: sqlite3.Row, *, with_text: bool = True, bar_variables: set
     }
     if with_text:
         raw_text = inline_math.normalize_math_text(row["text"], bar_variables)
+        raw_math = loads(row["math_json"], []) if "math_json" in row.keys() and row["math_json"] else []
+        raw_text, canonical_math = inline_math.collapse_repeated_math_text(raw_text, raw_math)
         d["text"] = clean_caption_text(raw_text) if row["kind"] == "caption" else raw_text
         d["bold"] = _bold_of(row)
         d["italic"] = _bold_of(row, "italic_json")
-        d["math"] = _math_of(row, bar_variables)
+        d["math"] = _math_of(row, bar_variables, raw_text, canonical_math)
     return d
 
 
-def _math_of(row: sqlite3.Row, bar_variables: set[str] | None = None) -> list[dict]:
+def _math_of(
+    row: sqlite3.Row,
+    bar_variables: set[str] | None = None,
+    text_override: str | None = None,
+    runs_override: list[dict] | None = None,
+) -> list[dict]:
     raw = row["math_json"] if "math_json" in row.keys() else None
-    from .parsing.inline_math import flatten_runs
-
-    runs = flatten_runs(loads(raw, [])) if raw else []
+    runs = runs_override if runs_override is not None else (inline_math.flatten_runs(loads(raw, [])) if raw else [])
+    source_text = text_override if text_override is not None else str(row["text"] or "")
+    # 旧解析结果可能把裸 TeX 留在 text 里却没有 math_json；读取时动态补成
+    # 行内公式，避免把 \beta_{1}、\mathrm{Ca^{2+}}、i_{f} 原样打印出来。
+    runs = inline_math.math_runs_for_text(source_text, runs)
+    source_text, runs = inline_math.collapse_repeated_math_text(source_text, runs)
     out = []
     for r in runs:
         item = dict(r)
@@ -102,6 +113,34 @@ def _ensure_paper(conn: sqlite3.Connection, paper_id: str) -> sqlite3.Row:
     return row
 
 
+def legacy_non_formula_equations(app: AppContext, paper_id: str) -> tuple[set[int], set[int]]:
+    """兼容旧解析结果：返回应从公式队列/正文公式块里排除的 equation id 和 passage ord。
+
+    解析器的新版本会在入库前完成这一步；旧库不需要用户先手动清空数据，阅读和公式任务
+    也会即时把图表刻度、图例、序号和普通标签排除掉。
+    """
+    with app.db.session() as conn:
+        equations = conn.execute(
+            "SELECT id, page, passage_ord, text, x0, y0, x1, y1 FROM equations WHERE paper_id = ?", (paper_id,)
+        ).fetchall()
+        figures = conn.execute(
+            "SELECT page, x0, y0, x1, y1, kind FROM figures WHERE paper_id = ?", (paper_id,)
+        ).fetchall()
+    by_page = {}
+    for f in figures:
+        by_page.setdefault(f["page"], []).append((f["x0"], f["y0"], f["x1"], f["y1"], f["kind"]))
+    bad_ids, bad_ords = set(), set()
+    for e in equations:
+        zones = [f[:4] for f in by_page.get(e["page"], []) if f[4] in ("figure", "table")]
+        bbox = (e["x0"], e["y0"], e["x1"], e["y1"])
+        inside = any(datablocks._center_in(bbox, z) for z in zones)
+        if datablocks.obvious_non_formula(e["text"]) or inside:
+            bad_ids.add(e["id"])
+            if e["passage_ord"] is not None:
+                bad_ords.add(e["passage_ord"])
+    return bad_ids, bad_ords
+
+
 def get_outline(app: AppContext, paper_id: str) -> dict:
     with app.db.session() as conn:
         _ensure_paper(conn, paper_id)
@@ -127,9 +166,12 @@ def page_passages(app: AppContext, paper_id: str, page: int) -> dict:
             PASSAGE_SQL + " WHERE p.paper_id = ? AND p.page = ? ORDER BY p.ord", (paper_id, page)
         ).fetchall()
     texts, bar_variables = _display_texts(app, paper_id, list(rows))
+    _bad_eq_ids, bad_eq_ords = legacy_non_formula_equations(app, paper_id)
     items = []
     for r in rows:
         item = passage_dict(r, bar_variables=bar_variables)
+        if r["ord"] in bad_eq_ords:
+            item["kind"] = "figure_text"
         item["text"] = texts[r["ord"]]
         items.append(item)
     return {"page": page, "width": info["width"], "height": info["height"], "items": items}
@@ -141,8 +183,9 @@ def full_text(app: AppContext, paper_id: str) -> dict:
         _ensure_paper(conn, paper_id)
         rows = conn.execute(PASSAGE_SQL + " WHERE p.paper_id = ? ORDER BY p.ord", (paper_id,)).fetchall()
     texts, bar_variables = _display_texts(app, paper_id, list(rows))
+    _bad_eq_ids, bad_eq_ords = legacy_non_formula_equations(app, paper_id)
     items = [
-        {"ord": r["ord"], "page": r["page"], "kind": r["kind"], "section_title": r["section_title"], "section_id": _sec_id(r), "source": r["source"], "text": texts[r["ord"]],
+        {"ord": r["ord"], "page": r["page"], "kind": "figure_text" if r["ord"] in bad_eq_ords else r["kind"], "section_title": r["section_title"], "section_id": _sec_id(r), "source": r["source"], "text": texts[r["ord"]],
          "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]], "bold": _bold_of(r), "italic": _bold_of(r, "italic_json"), "math": _math_of(r, bar_variables)}
         for r in rows
     ]

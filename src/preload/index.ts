@@ -23,6 +23,7 @@ const bridge: PaperDeskBridge = {
   clearS2Key: () => ipcRenderer.invoke(IPC.clearS2Key),
   hasS2Key: () => ipcRenderer.invoke(IPC.hasS2Key),
   openExternal: (url) => ipcRenderer.invoke(IPC.openExternal, url),
+  openPaperPdf: (paperId) => ipcRenderer.invoke(IPC.openPaperPdf, paperId),
   openPaperBrowser: (url) => ipcRenderer.invoke(IPC.openPaperBrowser, url),
   onPaperDownloaded(cb) {
     const handler = (_e: unknown, d: PaperDownload): void => cb(d)

@@ -192,7 +192,7 @@
   color: var(--text);
 }
 /* 阅读外观：两端对齐、段落首行缩进（只作用于正文段落，不动图注、表格、参考文献） */
-:root[data-justify='true'] .pd-tp:not(.pd-tp--caption):not(.pd-tp--table):not(.pd-tp--ref):not(.pd-tp--figtext) .pd-tp-p {
+  :root[data-justify='true'] .pd-tp:not(.pd-tp--caption):not(.pd-tp--table):not(.pd-tp--ref):not(.pd-tp--figtext):not(.pd-tp--aside):not(.pd-tp--footnote) .pd-tp-p {
   text-align: justify;
   /* 英文必须按词拉伸；inter-character 会把每个字母拆开，造成截图中的巨大字距。 */
   text-justify: inter-word;
@@ -202,7 +202,7 @@
   text-align: justify;
   text-justify: inter-word;
 }
-:root[data-indent='true'] .pd-tp:not(.pd-tp--caption):not(.pd-tp--table):not(.pd-tp--ref):not(.pd-tp--figtext) .pd-tp-p {
+  :root[data-indent='true'] .pd-tp:not(.pd-tp--caption):not(.pd-tp--table):not(.pd-tp--ref):not(.pd-tp--figtext):not(.pd-tp--aside):not(.pd-tp--footnote) .pd-tp-p {
   text-indent: 2em;
 }
 /* 暗色主题：图和公式截图是白底图片，降低亮度；公式截图反色成浅字深底 */
@@ -233,6 +233,26 @@
   font-size: 0.78em;
   color: var(--text-3);
 }
+.pd-tp--aside {
+  margin: 0.8em 0 1.1em;
+  padding: 0.55em 0.9em;
+  border-left: 3px solid var(--border-strong);
+  background: color-mix(in srgb, var(--panel) 82%, var(--accent) 18%);
+}
+.pd-tp--aside .pd-tp-p {
+  font-size: 0.9em;
+  line-height: 1.55;
+}
+  .pd-tp--footnote {
+    margin: 0.25em 0 0.9em 1.5em;
+    padding: 0.35em 0.8em;
+    border-left: 2px solid var(--border);
+    color: var(--text-2);
+  }
+  .pd-tp--footnote .pd-tp-p {
+    font-size: 0.82em;
+    line-height: 1.45;
+  }
 .pd-tp--ref .pd-tp-p {
   font-family: var(--rd-font-ref, var(--rd-font, var(--font-sans)));
   font-weight: var(--rd-weight-ref, var(--rd-weight, 400));
@@ -396,6 +416,16 @@
   max-height: 160px;
   object-fit: contain;
   margin: 6px auto 0;
+}
+/* 原始矢量公式与 KaTeX 公式使用相同的阅读字号；PDF 裁剪图的原始 point 尺寸
+   往往比正文小，设置最小高度后只放大过小的公式，不拉伸比例，也不限制长公式宽度。 */
+.pd-tp-eqimg--aligned {
+  /* SVG 的 intrinsic point 尺寸常比正文小；提高最小显示高度，避免人工复核时
+     原始矢量公式缩成一条很小的线。仍保持宽高比，过宽公式由容器约束。 */
+  min-height: 2.6em;
+  max-height: 10em;
+  height: auto;
+  width: auto;
 }
 .pd-tp-eqimg--small {
   max-height: 64px;

@@ -17,7 +17,12 @@ import httpx
 
 DEFAULT_URL = "http://127.0.0.1:8765"
 ENABLED = True                      # 总开关；tests/conftest 默认关
-TIMEOUT_S = 1800.0                  # 单篇最长等待（首次加载模型约 5 分钟）
+# MinerU 是增强路径，不应让它把整篇论文导入卡住半小时；超时后由
+# parse_best 自动回退内置解析。可用环境变量给本机较慢的服务适当放宽。
+try:
+    TIMEOUT_S = max(30.0, float(os.environ.get("PAPERDESK_MINERU_TIMEOUT_S", "120")))
+except ValueError:
+    TIMEOUT_S = 120.0
 _override: Callable[[Path], dict] | None = None   # 测试注入：返回 middle_json 字典
 
 

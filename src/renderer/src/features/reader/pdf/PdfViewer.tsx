@@ -9,7 +9,6 @@ import { useReaderStore } from '../readerStore'
 import { useMarksStore } from '../marksStore'
 import { useSearchStore } from '../searchStore'
 import { muteSync, syncMuted } from '../splitSync'
-import { HoverTranslate, type HoverTarget } from './HoverTranslate'
 import { usePrefs } from '@/stores/prefsStore'
 import { useTextStore } from '@/features/text/textStore'
 import { passageAtPoint } from '@/features/text/textModel'
@@ -17,6 +16,9 @@ import { buildRegions, regionAtPoint } from '../regions'
 import { contentBounds } from './cropBounds'
 import { ordAtPdfPoint } from '../outlinePos'
 import type { Annotation } from '@/lib/types'
+import { askFreeform, askQuick, copySelection, highlightSelection, noteSelection, searchSelection, translateSelection } from '../selectionActions'
+import { useContextMenu, type MenuItem } from '@/components/ui'
+import type { SelectionInfo } from './selection'
 
 /** 逐批读取每一页的真实尺寸；先用第一页尺寸占位，避免初始布局抖动。 */
 function usePageSizes(doc: PDFDocumentProxy): PageSize[] {
@@ -79,6 +81,7 @@ export function PdfViewer({ doc }: { doc: PDFDocumentProxy }) {
   const regions = useMemo(() => buildRegions(eqList, figuresByCaption, tablesByCaption), [eqList, figuresByCaption, tablesByCaption])
   const hits = useSearchStore((s) => s.hits)
   const activeHit = useSearchStore((s) => s.active)
+  const cm = useContextMenu()
 
   // ---------- 容器尺寸 ----------
   useEffect(() => {
@@ -275,24 +278,6 @@ export function PdfViewer({ doc }: { doc: PDFDocumentProxy }) {
     }
   }, [])
 
-  // 悬停约 0.5 秒：显示这一段的译文气泡（只在“悬停显示译文”打开且这个点真的落在某个段落里时）
-  const [hover, setHover] = useState<HoverTarget | null>(null)
-  const hoverTimer = useRef(0)
-  const onMouseMove = (e: ReactMouseEvent): void => {
-    window.clearTimeout(hoverTimer.current)
-    if (!usePrefs.getState().hoverTranslate || window.getSelection()?.isCollapsed === false) return
-    const cx = e.clientX
-    const cy = e.clientY
-    const target = e.target
-    hoverTimer.current = window.setTimeout(() => {
-      const pageEl = pageElementFromTarget(target)
-      if (!pageEl) return setHover(null)
-      const { x, y } = pointInPage(pageEl, cx, cy)
-      const it = passageAtPoint(useTextStore.getState().items, Number(pageEl.dataset.page), x, y, 0)
-      setHover(it && it.kind !== 'reference' ? { ord: it.ord, x: cx, y: cy } : null)
-    }, 500)
-  }
-
   const onClick = (e: ReactMouseEvent): void => {
     const sel = window.getSelection()
     const marks = useMarksStore.getState()
@@ -321,6 +306,37 @@ export function PdfViewer({ doc }: { doc: PDFDocumentProxy }) {
         useReaderStore.getState().jumpToEvidence({ page: it.page, bbox: it.bbox, ord: it.ord, from: 'pdf' })
       }
     }
+  }
+
+  /** PDF 里不因悬停自动翻译；右键落在文字段落上时，用户明确选择要做的操作。 */
+  const onContextMenu = (e: ReactMouseEvent): void => {
+    if (e.defaultPrevented) return
+    const root = containerRef.current
+    const selected = root ? readSelection(root) : null
+    const pageEl = pageElementFromTarget(e.target)
+    let sel: SelectionInfo | null = selected
+    let picked = Boolean(selected)
+    if (!sel && pageEl) {
+      const page = Number(pageEl.dataset.page)
+      const { x, y } = pointInPage(pageEl, e.clientX, e.clientY)
+      const it = passageAtPoint(useTextStore.getState().items, page, x, y, 0)
+      if (it && it.kind !== 'figure_text' && it.kind !== 'caption') {
+        sel = { text: it.text, page: it.page, rects: [it.bbox], clientRect: { left: e.clientX, top: e.clientY, right: e.clientX, bottom: e.clientY }, ord: it.ord }
+      }
+    }
+    if (!sel || !sel.text.trim()) return
+    const what = picked ? '所选文字' : '这一段'
+    const menu: MenuItem[] = [
+      { key: 'copy', label: `复制${what}`, onSelect: () => copySelection(sel!) },
+      { key: 'translate', label: `翻译${what}`, onSelect: () => translateSelection(sel!) },
+      { key: 'explain', label: `AI 解释${what}`, onSelect: () => askQuick(sel!, 'explain') },
+      { key: 'summarize', label: `AI 总结${what}`, onSelect: () => askQuick(sel!, 'summarize') },
+      { key: 'ask', label: `就${what}提问…`, onSelect: () => askFreeform(sel!) },
+      { key: 'note', label: `把${what}写进笔记`, onSelect: () => noteSelection(sel!) },
+      { key: 'highlight', label: '添加黄色高亮', onSelect: () => highlightSelection(sel!, 'yellow') },
+      { key: 'search', label: '在全文中搜索', onSelect: () => searchSelection(sel!) }
+    ]
+    cm.open(e, menu)
   }
 
   const onKeyDown = (e: ReactKeyboardEvent): void => {
@@ -353,16 +369,14 @@ export function PdfViewer({ doc }: { doc: PDFDocumentProxy }) {
       data-crop={crop ? `${Math.round(crop.left)}-${Math.round(crop.right)}` : undefined}
       tabIndex={0}
       onScroll={() => {
-        setHover(null)
         onScroll()
       }}
       onClick={onClick}
-      onMouseMove={onMouseMove}
-      onMouseLeave={() => window.clearTimeout(hoverTimer.current)}
+      onContextMenu={onContextMenu}
       onKeyDown={onKeyDown}
       aria-label="PDF 阅读区域"
     >
-      <HoverTranslate target={hover} onClose={() => setHover(null)} />
+      {cm.element}
       <div className="pd-viewer-inner" style={{ width: innerWidth, height: innerHeight }}>
         {sizes.length > 0 &&
           last >= first &&

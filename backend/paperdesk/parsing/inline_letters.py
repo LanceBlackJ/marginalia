@@ -1,6 +1,6 @@
 """补回行内“单个字母”的公式（变量 N、s、d、α……）。
 
-MinerU 只会把它认成公式的片段标成 equation_inline，孤零零的一个变量常常被当成普通文字。PDF 文字层里这样的变量是
+MinerU 只会把它认成公式的片段标成 equation_inline / inline_equation，孤零零的一个变量常常被当成普通文字。PDF 文字层里这样的变量是
 斜体或数学字体的单个字母：按位置找出来，补进段落的 math 列表（前端据此渲染成公式），已经有的公式不动。
 
 不确定就不补：英文里斜体的 “a”“I” 可能是冠词、代词，只有数学字体的才认；其它单字母要求前后都不是字母数字。"""
@@ -14,6 +14,7 @@ import pymupdf
 
 from .font_style import _is_italic
 from .layout import MATH_FONT_RE, clean_text
+from . import inline_math
 from .pdf_parser import _PARSE_LOCK, ParsedDoc
 
 log = logging.getLogger("paperdesk.parse")
@@ -133,6 +134,10 @@ def add_letters(parsed: ParsedDoc, path: Path) -> int:
                     for i, ch in enumerate(text):
                         if budget.get(ch, 0) <= 0:
                             continue
+                        # 单字母补回只能补变量；普通正文里的冠词 ``a``
+                        # 即使 PDF 把它排成斜体，也不能因为字体像数学就变成公式。
+                        if ch == "a" and inline_math._likely_article(text, i, i + 1):
+                            continue
                         before = text[i - 1] if i > 0 else " "
                         after = text[i + 1] if i + 1 < len(text) else " "
                         if _ALNUM.match(before) or _ALNUM.match(after) or any(x <= i < y for x, y, _r in existing) or any(x <= i < y for x, y in taken):
@@ -144,7 +149,9 @@ def add_letters(parsed: ParsedDoc, path: Path) -> int:
                     pairs = [(a, r) for a, _b, r in existing]  # 找不到位置的旧公式不动它（前端同样会跳过）
                     pairs += [(i, {"src": ch, "tex": ch}) for i, ch in found] + pairs_new
                     pairs.sort(key=lambda x: x[0])
-                    p.math = [r for _i, r in pairs]
+                    # MinerU 的行内公式和字体补回结果在同一段中汇合后，
+                    # 再做一次统一清洗，保证新入库的数据也不会留下 a/at/a_{t} 的重叠伪公式。
+                    p.math = inline_math.clean_math_runs(text, [r for _i, r in pairs])
                     added += len(found) + len(pairs_new)
         finally:
             doc.close()

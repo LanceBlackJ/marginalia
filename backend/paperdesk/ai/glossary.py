@@ -33,7 +33,7 @@ KINDS = ("术语", "缩写", "符号", "方法名", "前置知识")
 FOCUS_RE = re.compile(r"abstract|introduction|background|preliminar|method|conclusion|摘要|引言|绪论|背景|预备|方法|结论", re.I)
 
 SYSTEM = """你是帮读者在读论文之前先扫清概念障碍的导师。读者是研究生，读这篇论文时最怕：遇到不懂的术语、缩写、符号，或者论文默认读者已经懂的前置知识。
-请根据给出的论文原文（每段以 [P编号] 开头），列出读者读这篇之前（或读到时）最需要弄懂的 15 到 30 个概念。只输出 JSON：
+请根据给出的论文原文（每段以 [P编号] 开头），列出读者读这篇之前（或读到时）最需要弄懂的 10 到 24 个概念。只输出 JSON：
 {"terms": [
   {"term": "论文里的写法（英文原词、缩写或符号，原样照抄，如 residual connection、BLEU、d_model）",
    "zh": "中文名（没有通用译名就留空）",
@@ -89,11 +89,23 @@ def _norm(s: str) -> str:
     return re.sub(r"[\W_]+", "", s.lower())
 
 
+def _term_items(data: object) -> list:
+    """兼容模型把词条数组放在不同顶层键，避免格式小偏差导致整项失败。"""
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict):
+        return []
+    for key in ("terms", "items", "concepts", "glossary"):
+        value = data.get(key)
+        if isinstance(value, list):
+            return value
+    return []
+
+
 def _clean(data: object, texts: dict[int, str]) -> dict:
-    d = data if isinstance(data, dict) else {}
     out: list[dict] = []
     seen: set[str] = set()
-    for t in d.get("terms") or []:
+    for t in _term_items(data):
         if not isinstance(t, dict):
             continue
         term = " ".join(str(t.get("term") or "").split())
@@ -143,9 +155,10 @@ async def _run(app: AppContext, ctx: JobContext, paper_id: str) -> None:
     ctx.log(f"取 {len(paras)} 段正文（约 {len(user):,} 字）交给模型整理术语表")
     try:
         data = await ask_json(
-            app, system=SYSTEM, user=user, task_type="glossary", tier="strong", max_tokens=4096, paper_id=paper_id, job_id=ctx.job_id,
+            app, system=SYSTEM, user=user, task_type="glossary", tier="strong", max_tokens=6000, paper_id=paper_id, job_id=ctx.job_id,
             includes={"question": False, "selection": False, "notes": False, "supplements": False, "code": False},
             summary=f"发送了整篇论文的正文（压缩后约 {len(user):,} 字）和摘要，用来整理术语表",
+            retries=2,
         )
     except LLMError as err:
         raise ApiError(err.code, err.message) from err

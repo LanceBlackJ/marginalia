@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict
 
 from .ai import sse_response
 from ..ai.providers import LLMError
+from ..ai import settings as ai_settings
 from ..context import AppContext
 from ..jobs import JobManager
 from ..library import repo
@@ -49,7 +50,7 @@ def start_layout_ai(paper_id: str, force: bool = Query(False), ctx: AppContext =
 # ---- 公式 ----
 @router.get("/papers/{paper_id}/equations-latex")
 def equations_latex_status(paper_id: str, ctx: AppContext = Depends(get_ctx)):
-    """整篇论文已识别的公式 LaTeX（只读缓存，不调用模型）：{total, done, failed, complete, items}。"""
+    """整篇论文已识别的公式 LaTeX（只读缓存，不调用模型）：{total, done, review, failed, pending, complete, items}。"""
     _ensure_paper(ctx, paper_id)
     return formula_batch.status(ctx, paper_id)
 
@@ -58,6 +59,9 @@ def equations_latex_status(paper_id: str, ctx: AppContext = Depends(get_ctx)):
 def start_equations_latex(paper_id: str, ctx: AppContext = Depends(get_ctx)):
     """后台识别整篇论文里还没识别的公式（截图发给视觉模型，记入隐私日志）；没有要识别的返回 job_id=null。"""
     _ensure_paper(ctx, paper_id)
+    cfg = ai_settings.public_settings(ctx)
+    if not (cfg.get("has_api_key") and cfg.get("vision_model")):
+        raise ApiError("vision_not_configured", "需要先配置 API Key 和视觉模型，才能识别公式。", 400)
     return {"job_id": formula_batch.enqueue(ctx, paper_id)}
 
 

@@ -50,3 +50,17 @@ def test_tidy_drops_a_repeated_tail_sentence_but_keeps_real_ones():
     assert citeguard.tidy(ok) == ok
     short = "结果很好。很好。"
     assert citeguard.tidy(short) == short  # 太短的不动
+
+
+def test_tidy_removes_model_spaces_around_chinese_without_breaking_english():
+    from paperdesk.ai import citeguard
+
+    text = "大量 研究使用 LLMs 评估 （ Hong et al., 2023 ） 。 这是 a_{t} 公式。"
+    assert citeguard.tidy(text) == "大量研究使用LLMs评估（Hong et al., 2023）。这是a_{t}公式。"
+
+
+def test_tidy_preserves_hard_line_breaks_in_multiline_content():
+    from paperdesk.ai import citeguard
+
+    text = "第一步。\n第二步。\n第三步。"
+    assert citeguard.tidy(text) == text

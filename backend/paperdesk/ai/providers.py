@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from typing import AsyncIterator
@@ -145,6 +146,47 @@ OUTPUT_CAPS: dict[tuple[str, str], int] = {}
 _CTX_RE = re.compile(r"maximum context length is (\d+) tokens.{0,160}?(\d+) in the messages", re.S)
 _LIMIT_WORDS = ("max_tokens", "max_completion_tokens", "output tokens", "context length", "context_length", "maximum context", "too large")
 MIN_OUTPUT = 256
+
+
+def _windows_system_proxy() -> str | None:
+    """Read the user's HTTP proxy from Windows Internet Settings.
+
+    The desktop app normally inherits the proxy environment, but background
+    workers can be started without that environment.  Reading the setting here
+    keeps headless jobs and the desktop process on the same network path.  No
+    credentials or API configuration are read or logged by this helper.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            enabled = int(winreg.QueryValueEx(key, "ProxyEnable")[0] or 0)
+            server = str(winreg.QueryValueEx(key, "ProxyServer")[0] or "").strip()
+        if not enabled or not server:
+            return None
+
+        # Windows accepts either a single host:port or a per-scheme list such
+        # as "http=127.0.0.1:7890;https=127.0.0.1:7890".
+        selected = server
+        if ";" in server or "=" in server:
+            entries: dict[str, str] = {}
+            for item in server.split(";"):
+                if "=" in item:
+                    scheme, value = item.split("=", 1)
+                    entries[scheme.strip().lower()] = value.strip()
+            selected = entries.get("http") or entries.get("https") or entries.get("all") or ""
+        if not selected:
+            return None
+        if not re.match(r"^[a-z][a-z0-9+.-]*://", selected, re.I):
+            selected = f"http://{selected}"
+        return selected
+    except Exception:
+        # Proxy discovery is best-effort; httpx will still use its normal
+        # environment proxy handling when registry access is unavailable.
+        return None
 
 
 def allowed_output_from_error(body: str, sent: int) -> tuple[int, bool] | None:
@@ -295,9 +337,14 @@ class LLMProvider:
     def _payload(self, model, messages, *, temperature, max_tokens, json_mode, stream) -> dict: ...
     def _parse_stream_event(self, event: str | None, data: dict) -> StreamChunk | None: ...
 
-    def _client(self) -> httpx.AsyncClient:
+    def _client(self, *, direct: bool = False) -> httpx.AsyncClient:
+        # A supplied transport is used by tests and local adapters; it must
+        # remain untouched.  Normal HTTP calls also pick up the Windows proxy
+        # when the worker was launched without the desktop environment.
+        proxy = None if self.transport is not None or direct else _windows_system_proxy()
         return httpx.AsyncClient(
-            timeout=httpx.Timeout(self.timeout, connect=min(15.0, self.timeout)), transport=self.transport,
+            timeout=httpx.Timeout(self.timeout, connect=min(15.0, self.timeout)), transport=self.transport, proxy=proxy,
+            trust_env=not direct,
             headers={"User-Agent": USER_AGENT},
         )
 
@@ -368,10 +415,13 @@ class LLMProvider:
                                 json_mode=json_mode, stream=True)
         adapted = 0
         attempt = 0
+        # Try the actual network path first.  A configured Windows proxy is a
+        # fallback for networks where the gateway is only reachable through it.
+        proxy_fallback = False
         while True:
             started = False
             try:
-                async with self._client() as client:
+                async with self._client(direct=not proxy_fallback and self.transport is None) as client:
                     async with client.stream("POST", self._url(), headers=self._headers(), json=payload) as r:
                         if r.status_code != 200:
                             body = _scrub((await r.aread()).decode("utf-8", "replace"), self.api_key)
@@ -421,6 +471,13 @@ class LLMProvider:
                     raise
             except httpx.HTTPError as exc:
                 err = self._transport_error(exc)
+                # If direct access is unavailable, fall back to the configured
+                # Windows proxy.  This also covers networks where DNS is only
+                # available through the proxy; the reverse direction is not
+                # needed because direct access is the cheapest first probe.
+                if not proxy_fallback and self.transport is None and _windows_system_proxy():
+                    proxy_fallback = True
+                    continue
                 if started or attempt >= self.max_retries:
                     raise err from exc
             attempt += 1

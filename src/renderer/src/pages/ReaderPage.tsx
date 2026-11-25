@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { AlertCircle, ArrowLeft, FileX } from 'lucide-react'
 import { Button, EmptyState, Spinner } from '@/components/ui'
@@ -27,6 +27,10 @@ import { SplitView } from '@/features/reader/SplitView'
 import { useReaderShortcuts } from '@/features/reader/useReaderShortcuts'
 import { useMediaQuery } from '@/lib/hooks'
 import { useTextStore } from '@/features/text/textStore'
+import { reparsePapers } from '@/features/library/reparseActions'
+import { needsReparse } from '@/features/library/reparseModel'
+import { usePrefs } from '@/stores/prefsStore'
+import { textApi } from '@/lib/api.text'
 import { useMarksStore } from '@/features/reader/marksStore'
 import { useReaderStore } from '@/features/reader/readerStore'
 import { useSearchStore } from '@/features/reader/searchStore'
@@ -64,6 +68,8 @@ export function ReaderPage() {
   // PDF 只在需要时才加载（看 PDF 模式、或打开缩略图）；加载过就保留，来回切换不重复解析
   const [pdfWanted, setPdfWanted] = useState(false)
   const [pdfError, setPdfError] = useState<string | null>(null)
+  const [reparseGate, setReparseGate] = useState(false)
+  const reparseTried = useRef<string | null>(null)
 
   // 打开 / 切换论文：加载元数据、批注、书签、笔记、研究卡片
   useEffect(() => {
@@ -87,6 +93,25 @@ export function ReaderPage() {
     }
   }, [paperId])
 
+  // 旧解析结果不能在新版解析完成前继续显示：否则用户会先看到错误的段落/公式，
+  // 误以为新版规则没有生效。阅读页统一负责自动重解析并在期间遮住旧文字；
+  // 失败时旧数据仍保留，但会恢复可读，用户可从“更多 → 重新解析”重试。
+  const autoReparse = usePrefs((s) => s.autoReparse)
+  useEffect(() => {
+    if (!paper || !needsReparse(paper) || !autoReparse || reparseTried.current === paper.id) return
+    reparseTried.current = paper.id
+    setReparseGate(true)
+    void reparsePapers([paper.id], {
+      onDone: (id) => {
+        const st = useReaderStore.getState()
+        if (st.paperId !== id) return
+        st.closePaper()
+        void st.openPaper(id)
+      },
+      onFinished: () => setReparseGate(false)
+    })
+  }, [paper?.id, paper?.parser_outdated, autoReparse])
+
   // 补充材料：只有主论文才有“材料”标签；每次打开都重新询问授权
   const paperRole = paper?.role ?? 'paper'
   const loadedPaperId = paper?.id
@@ -99,6 +124,32 @@ export function ReaderPage() {
   // 加载 PDF 字节并交给 pdf.js
   const readable = loadState === 'ready' && paper?.status === 'ready' && paper.has_pdf
   const needPdf = readView === 'pdf' || readView === 'split' || (leftOpen && leftTab === 'thumbnails')
+
+  // 自动处理不能放在 TextReader 里：用户如果上次停在 PDF/并排界面，TextReader 不会挂载，
+  // 公式批量识别就永远不会启动。阅读页本身统一负责续跑，且只在确实存在 pending 步骤时调用。
+  const autoProcessingPaper = useRef<string | null>(null)
+  useEffect(() => {
+    if (autoProcessingPaper.current !== paperId) autoProcessingPaper.current = null
+    if (!paperId || reparseGate || !readable || textStatus !== 'ready' || autoProcessingPaper.current === paperId) return
+    let alive = true
+    void textApi.processing(paperId).then((summary) => {
+      if (!alive || autoProcessingPaper.current === paperId) return
+      const autoSteps = new Set(['quality', 'formulas', 'tables', 'index', 'glossary'])
+      const retryable = Object.entries(summary.steps).some(([name, step]) =>
+        autoSteps.has(name) && (step.state === 'pending' || step.state === 'failed')
+      )
+      if (!retryable) return
+      autoProcessingPaper.current = paperId
+      void textApi.startProcessing(paperId).catch(() => {
+        // 本次打开失败不反复重试；下次重新打开时再检查状态。
+        autoProcessingPaper.current = null
+      })
+    }).catch(() => undefined)
+    return () => {
+      alive = false
+    }
+  }, [paperId, reparseGate, readable, textStatus])
+
   useEffect(() => {
     if (needPdf) setPdfWanted(true)
   }, [needPdf])
@@ -190,6 +241,14 @@ export function ReaderPage() {
           description={paper.status === 'parsing' ? '解析完成后即可阅读，稍后再回来看看。' : (paper.parse_error ?? '请回到文献库，为它附加 PDF。')}
           action={<Button onClick={() => navigate('/library')}>返回文献库</Button>}
         />
+      </div>
+    )
+  }
+
+  if (reparseGate) {
+    return (
+      <div className="pd-gate">
+        <EmptyState icon={<Spinner size={20} />} title="正在用最新版规则重新解析论文…" description="解析完成前暂不显示旧的段落、公式和引用结果。原文、翻译和笔记会保留。" />
       </div>
     )
   }

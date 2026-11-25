@@ -8,6 +8,7 @@ from typing import Callable
 from ..context import AppContext
 from ..library.importer import _store_parsed, sha256_file, title_similarity, validate_pdf_file
 from ..parsing.pdf_parser import PdfError, ParsedDoc, parse_pdf
+from ..parsing.parse_best import _restore_section_prefixes
 from ..util import ApiError, dumps, new_id, utcnow
 
 
@@ -38,7 +39,7 @@ def import_supplement_pdf(
     parsed = parse_with_mineru(src, say)  # 和主论文一样：MinerU 优先（目录、版面、公式更准），不可用再走规则解析
     if parsed is None:
         try:
-            parsed = parse_pdf(src)
+            parsed = _restore_section_prefixes(parse_pdf(src), src)
         except PdfError as exc:
             raise ApiError("bad_request", str(exc)) from exc
 

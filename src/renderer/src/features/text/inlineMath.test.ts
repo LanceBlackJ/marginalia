@@ -5,6 +5,10 @@ const texOf = (s: string): string[] => splitInlineMath(s).flatMap((p) => ('tex' 
 const rejoin = (s: string): string => splitInlineMath(s).map((p) => ('tex' in p ? p.src : p.text)).join('')
 
 describe('splitInlineMath', () => {
+  it('repairs truncated mathrm commands in translated text', () => {
+    const parts = splitInlineMath('激活 \\mathr{Ca^{2+}} 通道')
+    expect(parts.flatMap((p) => ('tex' in p ? [p.tex] : []))).toContain('\\mathrm{Ca^{2+}}')
+  })
   it('normalizes shared PDF and translation noise before rendering', () => {
     expect(normalizeInlineTex(String.raw`(d_i - 1)\sum_{j\in \partial \beta all(i,b)}`)).toBe(String.raw`(d_i - 1)\sum_{j\in \partial Ball(i,b)}`)
     expect(normalizeInlineTex(String.raw`\frac{N!}{K!(N-K)!''}`)).toBe(String.raw`\frac{N!}{K!(N-K)!}`)
@@ -39,6 +43,41 @@ describe('splitInlineMath', () => {
   })
   it('renders translated subscript and tilde variables without delimiters', () => {
     expect(texOf(String.raw`我们将 a_{t} 替换为 \tilde{a}_{t}。`)).toEqual(['a_{t}', '\\tilde{a}_{t}'])
+  })
+  it('does not swallow the prose after a raw TeX command', () => {
+    const parts = splitInlineMath(String.raw`Norepinephrine activates \beta_{1} -receptors, which stimulate the enzyme adenylate cyclase, increasing cyclic adenosine monophosphate (cAMP) levels.`)
+    expect(texOf(String.raw`Norepinephrine activates \beta_{1} -receptors, which stimulate the enzyme adenylate cyclase, increasing cyclic adenosine monophosphate (cAMP) levels.`)).toEqual(['\\beta_{1}'])
+    expect(rejoin(String.raw`Norepinephrine activates \beta_{1} -receptors, which stimulate the enzyme adenylate cyclase, increasing cyclic adenosine monophosphate (cAMP) levels.`)).toBe(String.raw`Norepinephrine activates \beta_{1} -receptors, which stimulate the enzyme adenylate cyclase, increasing cyclic adenosine monophosphate (cAMP) levels.`)
+    expect(parts.some((p) => 'text' in p && p.text.includes('which stimulate the enzyme'))).toBe(true)
+  })
+  it('recognizes raw TeX and subscripts adjacent to Chinese text', () => {
+    expect(texOf(String.raw`激活 \beta_{1} 受体，导致 i_{f} 通道开放，更多 \mathrm{Ca^{2 + }} 通道被激活。`)).toEqual(['\\beta_{1}', 'i_{f}', '\\mathrm{Ca^{2 + }}'])
+  })
+  it('renders a raw left-right TeX group in a figure caption or translation', () => {
+    const source = String.raw`An NMPC constrains the \left[p_k^{\{2\}}\quad p_k^{\{3\}}\right]^{T} quad for safety.`
+    expect(texOf(source)).toContain(String.raw`\left[p_k^{\{2\}}\quad p_k^{\{3\}}\right]^{T}`)
+    expect(rejoin(source)).toBe(source)
+  })
+  it('repairs compact vector subscripts flattened by a PDF text layer', () => {
+    const source = 'An NMPC minimises the p1k for tracking and constrains the [p2k p3k]T for safety.'
+    expect(texOf(source)).toEqual(['p_{k}^{1}', '\\left[p_{k}^{2}\\;p_{k}^{3}\\right]^{T}'])
+    expect(rejoin(source)).toBe(source)
+  })
+
+  it('repairs compact variables whose PDF text layer moves a star into the index', () => {
+    const source = 'where ps∗ = [p1s∗ p2s∗ p3s∗]T, p1s∗ is the tangential component.'
+    expect(texOf(source)).toEqual([
+      'p_{s^*}',
+      '\\left[p_{s^*}^{1}\\;p_{s^*}^{2}\\;p_{s^*}^{3}\\right]^{T}',
+      'p_{s^*}^{1}',
+    ])
+    expect(rejoin(source)).toBe(source)
+  })
+
+  it('repairs compact variables in translated figure captions', () => {
+    const source = 'NMPC最小化p1k以实现跟踪，并约束[p2k p3k]T以确保安全。'
+    expect(texOf(source)).toEqual(['p_{k}^{1}', '\\left[p_{k}^{2}\\;p_{k}^{3}\\right]^{T}'])
+    expect(rejoin(source)).toBe(source)
   })
   it('renders short undelimited multiplication formulas emitted by translation', () => {
     expect(texOf(String.raw`节点级d\cdot s公式扩展为网络级量`)).toEqual([String.raw`d\cdot s`])

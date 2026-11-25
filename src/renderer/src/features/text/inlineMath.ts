@@ -26,13 +26,14 @@ const GREEK: Record<string, string> = {
 }
 
 // 以“不是字母数字”开头（或开头）、以“不是字母数字”结尾（或结尾）的单个希腊字母：用前瞻/后顾，不消耗边界字符
-const GREEK_RE = new RegExp(`(?<![\\p{L}\\p{N}_])([${Object.keys(GREEK).join('')}])(?![\\p{L}\\p{N}])`, 'gu')
-const SUBSCRIPT_RE = /(?<![\p{L}\p{N}_\\])([A-Za-z])_(?:\{([A-Za-z0-9,]{1,4})\}|([A-Za-z0-9]{1,3}))(?![\p{L}\p{N}_])/gu
-const POWER_RE = /(?<![\p{L}\p{N}_\\])((?:\d+(?:\.\d+)?|[A-Za-z]))\^(\{[A-Za-z0-9,*+\-]{1,12}\}|[A-Za-z0-9*]{1,12})(?![\p{L}\p{N}_])/gu
-const RAW_COMMAND = String.raw`\\(?:sum|prod|int|partial|nabla|frac|sqrt|bar|hat|tilde|vec|mathbf|mathrm|mathbb|mathcal|operatorname|text|cdot|times|pm|mp|leq?|geq?|neq|approx|sim|in|notin|mid|alpha|beta|gamma|delta|epsilon|theta|lambda|mu|nu|pi|rho|sigma|tau|phi|chi|psi|omega)`
+const GREEK_RE = new RegExp(`(?<![A-Za-z0-9_])([${Object.keys(GREEK).join('')}])(?![A-Za-z0-9_])`, 'gu')
+const SUBSCRIPT_RE = /(?<![A-Za-z0-9_\\])([A-Za-z])_(?:\{([A-Za-z0-9,]{1,4})\}|([A-Za-z0-9]{1,3}))(?![A-Za-z0-9_])/gu
+const POWER_RE = /(?<![A-Za-z0-9_\\])((?:\d+(?:\.\d+)?|[A-Za-z]))\^(\{[A-Za-z0-9,*+\-]{1,12}\}|[A-Za-z0-9*]{1,12})(?![A-Za-z0-9_])/gu
 const DELIMITED_LATEX_RE = /(?:\$([^$\n]+)\$|\\\(([\s\S]*?)\\\))/gu
-// 翻译模型偶尔直接输出未包在 $...$ 中的 LaTeX。中文/标点是自然的公式边界，最多截取 180 个字符，避免吞掉整段正文。
-const RAW_LATEX_RE = new RegExp(`(?<![\\p{L}\\p{N}\\\\])(${RAW_COMMAND}[^一-鿿。！？；，、\\n]{1,180}?)(?=[一-鿿。！？；，、\\n]|$)`, 'gu')
+// 翻译或 MinerU 有时保留完整的裸 TeX 分组，例如
+// `\left[p_k^{\{2\}}\quad p_k^{\{3\}}\right]^{T}`。它不是普通单个下标命中，
+// 必须整体交给 KaTeX，否则命令会直接作为正文显示。
+const RAW_DELIMITED_TEX_RE = /\\left\s*(?:\(|\[|\{)[\s\S]{1,480}?\\right\s*(?:\)|\]|\})(?:\s*\^\s*\{[^\n]{1,24}\})?/gu
 // 翻译模型还会输出没有定界符的短公式，例如 “d\\cdot s” 或 “d · s”。
 // 只允许少量数学原子和运算符，并要求至少出现 LaTeX 运算符、Unicode 运算符或上下标，避免把英文连字符误判成公式。
 const RAW_MATH_GROUP = String.raw`(?:\([A-Za-z0-9,+\-−–·∙⋅=<>≤≥≠≈∈∉≡ ]{1,32}\)|\[[A-Za-z0-9,+\-−–·∙⋅=<>≤≥≠≈∈∉≡ ]{1,32}\])`
@@ -46,9 +47,71 @@ const RAW_FUNCTION_MATH_RE = /(?<![\p{L}\p{N}_])([A-Za-z]{2,})\(([A-Za-z0-9_{} ,
 // O( … )：内部只允许字母数字、| + - * / ^ , . 空格和一层括号
 const BIGO_RE = /(?<![\p{L}\p{N}])O\(((?:[A-Za-z0-9|+\-*/^,. ]|\([A-Za-z0-9|+\-*/^,. ]*\))+)\)/gu
 
+// 某些 PDF 的文字层会把 `p_k^1` 线性化成 `p1k`。仅在向量方括号
+// 或明确的变量语境中恢复上下标，避免把普通的单词/编号误判成公式。
+const COMPACT_VECTOR_RE = /(?<![A-Za-z0-9_])\[((?:[A-Za-z])\d{1,2}(?:[A-Za-z])(?:[*∗])?)(?:\s+((?:[A-Za-z])\d{1,2}(?:[A-Za-z])(?:[*∗])?))+\]\s*(?:\^\s*)?T\b/gu
+const COMPACT_COMPONENT_RE = /^(?<base>[A-Za-z])(?<power>\d{1,2})(?<index>[A-Za-z])(?<star>[*∗])?$/
+const COMPACT_INDEX_RE = /(?<![A-Za-z0-9_])([A-Za-z])([A-Za-z])[*∗](?![A-Za-z0-9_])/gu
+
+function compactComponentTex(raw: string): string | null {
+  const m = COMPACT_COMPONENT_RE.exec(raw)
+  if (!m?.groups) return null
+  const index = `${m.groups.index}${m.groups.star ? '^*' : ''}`
+  return `${m.groups.base}_{${index}}^{${m.groups.power}}`
+}
+
+function compactIndexTex(raw: string): string | null {
+  const match = raw.match(/^([A-Za-z])([A-Za-z])[*∗]$/)
+  if (!match) return null
+  return `${match[1]}_{${match[2]}^*}`
+}
+
+function compactVectorTex(raw: string): string | null {
+  const match = raw.match(/^\[([^\]]+)\]\s*(?:\^\s*)?T$/)
+  if (!match) return null
+  const entries = match[1].trim().split(/\s+/).map(compactComponentTex)
+  if (entries.length < 2 || entries.some((entry): entry is null => entry == null)) return null
+  return `\\left[${entries.join('\\;')}\\right]^{T}`
+}
+
+function compactMathHits(text: string): Hit[] {
+  const out: Hit[] = []
+  const occupied: Array<[number, number]> = []
+  for (const m of text.matchAll(COMPACT_VECTOR_RE)) {
+    const tex = compactVectorTex(m[0])
+    if (!tex) continue
+    out.push({ start: m.index!, end: m.index! + m[0].length, tex })
+    occupied.push([m.index!, m.index! + m[0].length])
+  }
+  for (const m of text.matchAll(COMPACT_INDEX_RE)) {
+    const tex = compactIndexTex(m[0])
+    if (!tex) continue
+    out.push({ start: m.index!, end: m.index! + m[0].length, tex })
+    occupied.push([m.index!, m.index! + m[0].length])
+  }
+  for (const m of text.matchAll(/(?<![A-Za-z0-9_])([A-Za-z]\d{1,2}[A-Za-z][*∗]?)(?![A-Za-z0-9_])/gu)) {
+    const start = m.index!
+    const end = start + m[0].length
+    if (occupied.some(([a, b]) => start < b && end > a)) continue
+    const before = text.slice(Math.max(0, start - 36), start)
+    const after = text.slice(end, Math.min(text.length, end + 36))
+    // 典型的“the p1k for tracking”/“component p1k”语境；不对任意
+    // 三字符标识符开启全局公式化。
+    if (!/(?:\b(?:the|a|an|component|components|coordinate|variable|denote|denotes|where|vector)\s*)$/i.test(before)
+      && !/[=[,]\s*$/.test(before)
+      && !/(?:\b(?:for|as|is|to|of)\s+(?:tracking|control|safety|avoidance|constraints?|the\s+(?:tangential|transverse|coordinate|component))\b|为(?:切向|横向|坐标|分量)|(?:以|用于|为)\s*(?:实现|完成|跟踪|控制|确保|安全|约束))/i.test(after)) continue
+    const tex = compactComponentTex(m[0])
+    if (tex) out.push({ start, end, tex })
+  }
+  return out
+}
+
 /** 与后端保持一致：清掉不改变数学含义的 PDF/模型转写噪声。 */
 export function normalizeInlineTex(tex: string): string {
   let t = tex.normalize('NFKC').trim()
+  // OCR/翻译偶尔把 \mathrm 截成 \mathr；这是明确的 TeX 命令截断，
+  // 统一修复后再交给 KaTeX，避免公式以反斜杠文本显示。
+  t = t.replace(/\\mathr(?=\s*\{)/g, '\\mathrm')
   t = t.replace(/[\u0001\u0003]\s*([A-Za-z])/g, '\\bar{$1}')
   t = t.replace(/([A-Za-z])[¯ˉ‾]/g, '\\bar{$1}')
   t = t.replace(/'+(?=\s*})/g, '')
@@ -57,7 +120,7 @@ export function normalizeInlineTex(tex: string): string {
 }
 
 export function normalizeInlineText(text: string): string {
-  let t = text.replace(/[\u0001\u0003]\s*([A-Za-z])/g, '\\bar{$1}').replace(/([A-Za-z])[¯ˉ‾]/g, '\\bar{$1}')
+  let t = text.replace(/\\mathr(?=\s*\{)/g, '\\mathrm').replace(/[\u0001\u0003]\s*([A-Za-z])/g, '\\bar{$1}').replace(/([A-Za-z])[¯ˉ‾]/g, '\\bar{$1}')
   t = t.replace(/'+(?=\s*})/g, '')
   return t.replace(/\\partial\s+\\([A-Za-z]+)\s+([A-Za-z]{2,})(?=\s*[([{|])/g, (_all, command: string, tail: string) => `\\partial ${command[0].toUpperCase()}${tail}`)
 }
@@ -90,6 +153,87 @@ function normalizeRawMathTex(tex: string): string {
     .replace(/\s*≡\s*/g, ' \\equiv ')
 }
 
+const RAW_TEX_COMMANDS = new Set([
+  'alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta', 'eta', 'theta', 'lambda', 'mu', 'nu', 'xi', 'pi', 'rho',
+  'sigma', 'tau', 'phi', 'chi', 'psi', 'omega', 'mathrm', 'mathit', 'mathbf', 'mathbb', 'mathcal', 'operatorname',
+  'text', 'bar', 'overline', 'hat', 'tilde', 'vec', 'dot', 'ddot', 'frac', 'dfrac', 'tfrac', 'sqrt', 'sum', 'prod',
+  'int', 'partial', 'nabla', 'cdot', 'times', 'pm', 'mp', 'le', 'leq', 'ge', 'geq', 'neq', 'approx', 'sim', 'in',
+  'notin', 'mid', 'vert', 'Vert', 'left', 'right', 'log', 'ln', 'exp', 'sin', 'cos', 'tan', 'max', 'min'
+])
+
+function consumeGroup(text: string, start: number): number {
+  if (text[start] !== '{') return start
+  let depth = 0
+  let escaped = false
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === '\\') {
+      escaped = true
+    } else if (ch === '{') {
+      depth++
+    } else if (ch === '}' && --depth === 0) {
+      return i + 1
+    }
+  }
+  return start
+}
+
+function consumeScript(text: string, start: number): number {
+  if (text[start] !== '_' && text[start] !== '^') return start
+  let i = start + 1
+  while (/\s/.test(text[i] ?? '')) i++
+  if (text[i] === '{') return consumeGroup(text, i)
+  return i < text.length && /[A-Za-z0-9+*()\-]/.test(text[i]) ? i + 1 : start
+}
+
+/** 只提取 TeX 命令自己的参数/上下标，不能把命令后面的整句英文吞成一个公式。 */
+function rawLatexHits(text: string): Hit[] {
+  const out: Hit[] = []
+  const occupied: Array<[number, number]> = []
+  const commandRe = /\\([A-Za-z]+)/g
+  const bareAllowed = new Set(['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'theta', 'lambda', 'mu', 'nu', 'xi', 'pi', 'rho', 'sigma', 'tau', 'phi', 'chi', 'psi', 'omega', 'partial', 'nabla', 'sum', 'prod', 'int'])
+  for (const m of text.matchAll(commandRe)) {
+    const command = m[1]
+    if (!RAW_TEX_COMMANDS.has(command)) continue
+    let end = m.index! + m[0].length
+    let cursor = end
+    let hasArgument = false
+    while (cursor < text.length) {
+      let probe = cursor
+      while (/\s/.test(text[probe] ?? '')) probe++
+      if (text[probe] === '{') {
+        const after = consumeGroup(text, probe)
+        if (after === probe) break
+        end = after
+        cursor = after
+        hasArgument = true
+        continue
+      }
+      if (text[probe] === '_' || text[probe] === '^') {
+        const after = consumeScript(text, probe)
+        if (after === probe) break
+        end = after
+        cursor = after
+        hasArgument = true
+        continue
+      }
+      break
+    }
+    if (!hasArgument && !bareAllowed.has(command)) continue
+    if (occupied.some(([a, b]) => m.index! < b && end > a)) continue
+    const tex = normalizeInlineTex(text.slice(m.index!, end))
+    if (tex && isSafeInlineTex(tex)) {
+      out.push({ start: m.index!, end, tex })
+      occupied.push([m.index!, end])
+    }
+  }
+  return out
+}
+
 /** 把一段普通文字切成“文字 / 行内公式”交替的片段。没有可处理的写法时返回单个文字片段。 */
 export function splitInlineMath(text: string): MathPiece[] {
   text = normalizeInlineText(text)
@@ -98,12 +242,11 @@ export function splitInlineMath(text: string): MathPiece[] {
     const tex = normalizeInlineTex((m[1] ?? m[2]).trim())
     if (tex) hits.push({ start: m.index!, end: m.index! + m[0].length, tex })
   }
-  for (const m of text.matchAll(RAW_LATEX_RE)) {
-    const tex = normalizeInlineTex(m[1].trim())
-    // 至少要有上下标、分组、运算符或第二个命令，单独一个 \alpha 不抢普通文字。
-    if (!/[{}_^]|\s[+\-=*/(),]|\\(?:cdot|times|pm|mp|leq?|geq?|neq|approx|sim|in|notin|mid)|\\[A-Za-z]+.*\\[A-Za-z]+/.test(tex)) continue
-    hits.push({ start: m.index!, end: m.index! + m[0].length, tex })
+  for (const m of text.matchAll(RAW_DELIMITED_TEX_RE)) {
+    const tex = normalizeInlineTex(m[0])
+    if (tex && isSafeInlineTex(tex)) hits.push({ start: m.index!, end: m.index! + m[0].length, tex })
   }
+  hits.push(...rawLatexHits(text))
   for (const m of text.matchAll(RAW_SYMBOL_MATH_RE)) {
     const src = m[1].trim()
     if (!/[\\·∙⋅×±≤≥≠≈∈∉≡−–]|[_^]/.test(src)) continue
@@ -118,6 +261,7 @@ export function splitInlineMath(text: string): MathPiece[] {
     const tex = bigOTex(m[1])
     if (tex) hits.push({ start: m.index!, end: m.index! + m[0].length, tex })
   }
+  hits.push(...compactMathHits(text))
   for (const m of text.matchAll(SUBSCRIPT_RE)) {
     hits.push({ start: m.index!, end: m.index! + m[0].length, tex: `${m[1]}_{${m[2] ?? m[3]}}` })
   }

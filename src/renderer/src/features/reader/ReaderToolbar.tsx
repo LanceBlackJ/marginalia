@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useBack } from '@/lib/useBack'
 import {
@@ -31,7 +31,7 @@ import { api } from '@/lib/api'
 import { codeApi } from '@/lib/api.code'
 import { toast } from '@/components/ui'
 import { errorMessage } from '@/lib/api'
-import { openPaperBrowser } from '@/lib/native'
+import { openPaperBrowser, openPaperPdf } from '@/lib/native'
 import { formatAuthors } from '@/lib/format'
 import { useNotesStore } from '@/features/notes/notesStore'
 import { CiteDialog } from '@/features/library/CiteDialog'
@@ -255,25 +255,6 @@ export function ReaderToolbar() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paperIdForUndo])
 
-  // 有新版解析的论文：打开时自动重新解析（后台进行、有备份、可撤销；设置里能关）。每次打开同一篇只自动试一次
-  const autoReparse = usePrefs((s) => s.autoReparse)
-  const autoTried = useRef<string | null>(null)
-  const outdated = !!paper && needsReparse(paper)
-  useEffect(() => {
-    if (!paper || !outdated || !autoReparse || autoTried.current === paper.id) return
-    autoTried.current = paper.id
-    void reparsePapers([paper.id], {
-      onDone: (id) => {
-        const st = useReaderStore.getState()
-        if (st.paperId !== id) return
-        st.closePaper()
-        void st.openPaper(id)
-        refreshUndo(id)
-      }
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [paper?.id, outdated, autoReparse])
-
   if (!paper) return null
 
   const toggleFavorite = async (): Promise<void> => {
@@ -354,6 +335,7 @@ export function ReaderToolbar() {
     { key: 'bookmark', label: '为当前页添加书签', icon: <BookmarkPlus size={15} />, onSelect: addBookmark },
     { key: 'cite', label: '生成引用', icon: <Quote size={15} />, onSelect: () => setCiteOpen(true) },
     { key: 'info', label: '论文信息', icon: <Info size={15} />, onSelect: () => setInfoOpen(true) },
+    { key: 'open-pdf', label: '用默认程序打开 PDF', icon: <ExternalLink size={15} />, onSelect: () => void openPaperPdf(paper.id).catch((err) => toast.error('打开 PDF 失败', errorMessage(err))) },
     ...(canReparse(paper)
       ? [{ key: 'reparse', label: '重新解析这篇论文…', hint: needsReparse(paper) ? '有新版解析' : undefined, icon: <RefreshCw size={15} />, onSelect: () => setReparseOpen(true) }]
       : []),

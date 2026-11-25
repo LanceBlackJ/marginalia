@@ -19,7 +19,7 @@ TRANSCRIBE_SYSTEM = (
     "你是严谨的数学公式转写器。把图片里的数学公式转写成 LaTeX。\n"
     "要求：\n"
     "1. 只转写图中的公式本身，不要解释，不要补充图里没有的内容。\n"
-    "2. 用一个 ```latex 代码块输出公式；多行公式用 aligned 环境；公式编号如 (1) 写成 \\tag{1}。\n"
+    "2. 必须逐行检查公式区域：多行/对齐公式的每一行都要保留，包括没有公式编号的第一行或最后一行；不要因为编号只出现在最后一行就漏掉前面的行。用一个 ```latex 代码块输出公式；多行公式用 aligned 环境；公式编号如 (1) 写成 \\tag{1}。\n"
     "3. 看不清的符号不要猜，用 ? 占位，并把置信度降低。\n"
     "4. 代码块之后单独一行写 CONFIDENCE: high、medium 或 low（图像模糊、符号不确定时不要写 high）。"
 )
@@ -111,6 +111,61 @@ def clean_latex(raw: str) -> tuple[str, str, list[str]]:
     return latex, confidence, warnings
 
 
+def normalize_equation_tag(latex: str, number: str | None) -> str:
+    """只保留版面识别出的编号，避免视觉模型给无编号公式臆造 ``\\tag{1}``。"""
+    latex = re.sub(r"\\tag\*?\{[^}]*\}", "", latex).strip()
+    if number:
+        latex = f"{latex} \\tag{{{number}}}".strip()
+    return latex
+
+
+def local_latex_from_text(text: str, number: str | None = None) -> str | None:
+    """Convert only unambiguous, text-layer sequence formulas without guessing.
+
+    A few publishers expose simple display equations as perfectly readable text
+    while the formula image is unavailable or the vision call is interrupted.
+    This deliberately accepts one narrow mathematical grammar: a zero-to-final
+    state chain with an ellipsis.  Everything else must still go through the
+    vector/vision pipeline, so this cannot turn prose into a fabricated formula.
+    """
+    source = re.sub(r"\s+", " ", (text or "").strip())
+    source = re.sub(r"\s*([=<>])\s*", r" \1 ", source)
+    # 某些数学字体的文字层会把变量与下标拆成 ``s 0``、``s f``；
+    # 这里只在“零到终点序列”这一条严格语法里压回变量名，不影响普通正文。
+    source = re.sub(r"\b([A-Za-z])\s+([0-9A-Za-z])\b", r"\1\2", source)
+    source = source.rstrip(" .。")
+    pattern = re.compile(
+        r"^0 = s0 < s1 < (?:\.\s*){2,3} < sm(?:[−-]1)? < sm = sf$"
+    )
+    if not pattern.fullmatch(source):
+        return None
+    latex = r"0 = s_0 < s_1 < \cdots < s_{m-1} < s_m = s_f"
+    return normalize_equation_tag(latex, number)
+
+
+def store_latex(
+    app: AppContext,
+    *,
+    equation_id: int,
+    paper_id: str,
+    latex: str,
+    confidence: str = "high",
+    status: str = "ok",
+    warnings: list[str] | None = None,
+    error: str | None = None,
+    model: str = "local-structured-parser",
+) -> None:
+    """Persist a verified local result using the same cache contract as vision."""
+    with app.db.session() as conn:
+        conn.execute(
+            "INSERT INTO equation_latex(equation_id, paper_id, latex, confidence, status, warnings_json, error, model, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(equation_id) DO UPDATE SET latex=excluded.latex, "
+            "confidence=excluded.confidence, status=excluded.status, warnings_json=excluded.warnings_json, "
+            "error=excluded.error, model=excluded.model, created_at=excluded.created_at",
+            (equation_id, paper_id, latex, confidence, status, dumps(warnings or []), error, model, utcnow()),
+        )
+
+
 def get_cached(app: AppContext, equation_id: int) -> dict | None:
     with app.db.session() as conn:
         r = conn.execute("SELECT * FROM equation_latex WHERE equation_id = ?", (equation_id,)).fetchone()
@@ -181,19 +236,24 @@ async def transcribe_equation(app: AppContext, paper_id: str, equation_id: int, 
         includes={"question": False, "selection": False, "notes": False, "supplements": False, "code": False, "images": True},
         summary=f"发送了最多 3 张公式截图（第 {eq['page']} 页：两种分辨率各 1 张，两次结果不一致时再发 1 张对照）用于转写 LaTeX 并交叉核对",
     )
-    messages = build(crop_png(app, paper_id, eq["page"], eq["bbox"], 200))
+    # 公式识别必须尽量只给模型当前公式。双栏论文里相邻公式可能只隔几
+    # 个 pt；默认边距会把下一条公式一并送入模型，导致 (21)/(22)、(35)/(36)
+    # 被合并转写。公式 bbox 已来自文字层/版面区域，只保留很小的安全边距。
+    messages = build(crop_png(app, paper_id, eq["page"], eq["bbox"], 200, pad=1.5))
     res = await provider.complete(choice.model, messages, temperature=0, max_tokens=1500)
     service._log_usage(TaskType.VISION, choice.model, res.usage, messages, res.text, paper_id)
     latex, confidence, warnings = clean_latex(res.text)
+    latex = normalize_equation_tag(latex, eq["number"])
     if latex:
         # 视觉模型自报的置信度不可靠（真实网关上出现过漏掉 \setminus 却自报 high）：换一个分辨率独立再转写一次，
         # 两次结果不一致就如实提示，并把置信度压到 low。第二次失败不影响第一次的结果。
-        png2 = crop_png(app, paper_id, eq["page"], eq["bbox"], 300)
+        png2 = crop_png(app, paper_id, eq["page"], eq["bbox"], 300, pad=1.5)
         messages2 = build(png2)
         try:
             res2 = await provider.complete(choice.model, messages2, temperature=0, max_tokens=1500)
             service._log_usage(TaskType.VISION, choice.model, res2.usage, messages2, res2.text, paper_id)
             latex2, _conf2, _w2 = clean_latex(res2.text)
+            latex2 = normalize_equation_tag(latex2, eq["number"])
         except LLMError:
             latex2 = ""
         if latex2 and tex_key(latex2) != tex_key(latex):

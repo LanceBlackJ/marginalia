@@ -10,11 +10,18 @@ from __future__ import annotations
 
 import re
 
-_NAME = r"[A-Z][\w'’\-]+"
+from ..parsing import inline_math
+
+# ``\w`` includes CJK characters in Python.  If a citation follows Chinese
+# text without a space (for example ``来自Cobbe et al. (2021)``), that broad
+# token can consume the whole preceding sentence.  Author names in the
+# supported paper formats are Latin-alphabet tokens, with accents, digits,
+# apostrophes and hyphens allowed.
+_NAME = r"[A-Za-zÀ-ÖØ-öø-ÿ][A-Za-zÀ-ÖØ-öø-ÿ0-9'’\-]*"
 _YEAR = r"(?:19|20)\d{2}[a-z]?"
 _SEG = rf"{_NAME}(?:\s+et\s+al\.?|(?:,|\s+and|\s+&)\s+{_NAME}(?:\s+et\s+al\.?)?)*,?\s*{_YEAR}(?:\s*,\s*{_YEAR})*"
 _PAREN = rf"\(\s*(?:(?:e\.g\.|see|cf\.|i\.e\.)[,\s]+)?{_SEG}(?:\s*;\s*(?:(?:see|cf\.)\s+)?{_SEG})*\s*\)"
-_NARRATIVE = rf"{_NAME}(?:\s+et\s+al\.?|\s+and\s+{_NAME}|\s+&\s+{_NAME})?\s+\(\s*{_YEAR}(?:\s*[,;]\s*{_YEAR})*\s*\)"
+_NARRATIVE = rf"(?<![A-Za-z_]){_NAME}(?:\s+et\s+al\.?|\s+and\s+{_NAME}|\s+&\s+{_NAME})?\s+\(\s*{_YEAR}(?:\s*[,;]\s*{_YEAR})*\s*\)"
 _NUMERIC = r"\[\d+(?:\s*[,–\-]\s*\d+)*\]"
 CITE_RE = re.compile("|".join([_PAREN, _NARRATIVE, _NUMERIC]))
 _SLOT_RE = re.compile(r"⟦\s*(\d+)\s*⟧")
@@ -26,6 +33,7 @@ def math_spans(text: str, runs: list[dict] | None) -> list[tuple[int, int]]:
     """把解析时还原的行内公式 [{src, tex}] 按顺序定位到文字里（和前端 textModel.mathRanges 同一套规则）：
     只认有 tex 的；很短的片段（单个变量）要求前后不是字母数字，避免命中词中间；找不到的跳过。"""
     candidates: list[tuple[int, int]] = []
+    runs = inline_math.clean_math_runs(text, runs)
     # 解析阶段可能把普通英文短词登记为数学片段（例如 at → a_{t}）。
     # 这些词不能在翻译前被占位，也不能在译文末尾被当作“丢失公式”补回。
     short_words = {"an", "as", "at", "be", "by", "do", "he", "if", "in", "is", "it", "me", "my", "no", "of", "on", "or", "so", "to", "up", "us", "we", "am", "go", "oh", "ok"}
@@ -120,10 +128,23 @@ _CJK = "[　-〿一-鿿＀-￯]"
 
 
 def tidy(text: str) -> str:
-    """译文里的多余空格：汉字、全角标点之间不该有空格（模型常在占位符两边或断句处多加），连续空格并成一个。"""
-    t = re.sub(rf"(?<={_CJK})[ 	]+(?={_CJK})", "", text)
-    t = re.sub(rf"(?<={_CJK})[ 	]+(?=[，。；：！？、）】》」”])", "", t)
+    """统一译文排版空白，但保留英文短语内部和公式内部的必要空格。"""
+    t = str(text or "").replace("\u00a0", " ").replace("\u3000", " ")
+    t = re.sub(rf"(?<={_CJK})[ 	]+(?={_CJK})", "", t)
+    t = re.sub(rf"(?<={_CJK})[ 	]+(?=[，。；：！？、）】》」”’])", "", t)
     t = re.sub(rf"(?<=[（【《「“])[ 	]+(?={_CJK})", "", t)
+    t = re.sub(rf"(?<=[，。；：！？、])[ 	]+(?={_CJK})", "", t)
+    # 中文和英文/数字之间的孤立空格通常是模型造成的；英文短语内部
+    # （如 Hong et al., 2023）不会命中这两条规则。
+    # 标点前的空格来自模型排版，不论标点前是中文、英文还是公式都去掉。
+    t = re.sub(r"[ \t]+(?=[，。；：！？、,.!?;:）】》」”’])", "", t)
+    t = re.sub(r"[ \t]+(?=[)\]}])", "", t)
+    t = re.sub(r"(?<=[(\[{])[ \t]+", "", t)
+    t = re.sub(r"(?<=[)\]}])[ \t]+(?=" + _CJK + r")", "", t)
+    t = re.sub(rf"(?<={_CJK})[ 	]+(?=[A-Za-z0-9])", "", t)
+    t = re.sub(rf"(?<=[A-Za-z0-9])[ 	]+(?={_CJK})", "", t)
+    t = re.sub(rf"(?<={_CJK})[ 	]+(?=[（【《「“])", "", t)
+    t = re.sub(rf"(?<=[）】》」”’])[ 	]+(?={_CJK})", "", t)
     return drop_repeated_tail(re.sub(r"[ 	]{2,}", " ", t))
 
 
@@ -135,6 +156,11 @@ def _core(s: str) -> str:
 def drop_repeated_tail(text: str) -> str:
     """模型有时把最后一句话原样再说一遍（“……韧性至关重要6。 网络结构和底层动力学如何影响其整体系统韧性6。”）：
     最后一句去掉数字和标点后，整句已经出现在前面的文字里，就丢掉这个重复的尾巴。"""
+    # 多行日志、算法步骤和提示词中的换行本身是版式信息。这里如果
+    # 用 ``\s*`` 拆句再无分隔符拼回，会把所有硬换行压成一行；重复尾
+    # 句清理不能以破坏原文结构为代价。
+    if "\n" in text or "\r" in text:
+        return text
     parts = re.split(r"(?<=[。！？!?])\s*", text.strip())
     parts = [p for p in parts if p]
     if len(parts) < 2:

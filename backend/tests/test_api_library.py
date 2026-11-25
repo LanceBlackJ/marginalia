@@ -245,6 +245,31 @@ def test_job_failure_retry_and_recovery(api):
     assert api.wait_job("p1")["status"] == "failed" and len(calls) == 3
 
 
+def test_recovery_marks_interrupted_quality_review_as_failed(api):
+    """重启后不能把已经中断的质量复核继续显示成“进行中”。"""
+    with api.ctx.db.session() as conn:
+        conn.execute("INSERT INTO papers(id,title,status,created_at,updated_at) VALUES ('qr-paper','质量复核测试','ready','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
+        conn.execute("INSERT INTO jobs(id,type,title,status,payload_json,created_at) VALUES ('qr-job','quality_review','复核','running','{}','2026-01-01T00:00:00Z')")
+        conn.execute("INSERT INTO paper_quality_reviews(paper_id,status,job_id,model,kinds_json,summary_json,error,updated_at) VALUES ('qr-paper','running','qr-job','test','[]','{}',NULL,'2026-01-01T00:00:00Z')")
+    api.ctx.jobs.recover()
+    assert api.get("/jobs/qr-job").json()["status"] == "failed"
+    with api.ctx.db.session() as conn:
+        row = conn.execute("SELECT status,error FROM paper_quality_reviews WHERE paper_id='qr-paper'").fetchone()
+    assert row["status"] == "failed" and "中断" in row["error"]
+
+
+def test_recovery_reconciles_old_quality_review_job_status(api):
+    """旧版本已经把 job 标失败但复核表仍 running 时，启动对账也要修复。"""
+    with api.ctx.db.session() as conn:
+        conn.execute("INSERT INTO papers(id,title,status,created_at,updated_at) VALUES ('qr-paper-old','旧复核测试','ready','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')")
+        conn.execute("INSERT INTO jobs(id,type,title,status,payload_json,created_at) VALUES ('qr-job-old','quality_review','旧复核','failed','{}','2026-01-01T00:00:00Z')")
+        conn.execute("INSERT INTO paper_quality_reviews(paper_id,status,job_id,model,kinds_json,summary_json,error,updated_at) VALUES ('qr-paper-old','running','qr-job-old','test','[]','{}',NULL,'2026-01-01T00:00:00Z')")
+    api.ctx.jobs.recover()
+    with api.ctx.db.session() as conn:
+        row = conn.execute("SELECT status,error FROM paper_quality_reviews WHERE paper_id='qr-paper-old'").fetchone()
+    assert row["status"] == "failed" and "中断" in row["error"]
+
+
 def test_job_cancel_running(api):
     import threading
 

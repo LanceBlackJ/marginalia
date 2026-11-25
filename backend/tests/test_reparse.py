@@ -191,6 +191,22 @@ def test_equation_and_figure_caches_are_rebound_to_new_ids(api, tmp_path):
     assert st["figure_analysis"]["kept"] == len(figs)
 
 
+def test_cached_latex_from_a_merged_formula_half_is_rebound():
+    old = [
+        {"id": 1, "page": 4, "x0": 100, "y0": 80, "x1": 280, "y1": 110, "number": None},
+        {"id": 2, "page": 4, "x0": 280, "y0": 80, "x1": 420, "y1": 110, "number": "8"},
+    ]
+    new = [{"id": 9, "page": 4, "x0": 100, "y0": 80, "x1": 420, "y1": 110, "number": "8"}]
+    em = reparse.match_regions(old, new, "number")
+    reparse._rebind_cached_equation_regions(
+        old,
+        new,
+        {"equation_latex": [{"equation_id": 1, "latex": "x+y", "status": "ok"}]},
+        em,
+    )
+    assert em == {1: 9}
+
+
 def test_failure_inside_the_transaction_leaves_old_data_unchanged(imported, monkeypatch):
     api, pid = imported
     _age(api, pid)

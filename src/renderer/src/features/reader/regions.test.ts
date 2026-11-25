@@ -31,6 +31,20 @@ describe('公式/图/表区域', () => {
     expect(regionAtPoint(nested, 3, 150, 110)?.kind).toBe('equation')
   })
 
+  it('复合图的子图框优先于整图框，点击 (a)/(b) 可分别定位', () => {
+    const composite = fig(12, 5, [0, 0, 600, 300], 50)
+    composite.panels = [
+      { label: 'a', bbox: [0, 0, 290, 140] },
+      { label: 'b', bbox: [310, 0, 600, 140] },
+      { label: 'c', bbox: [0, 160, 290, 300] },
+    ]
+    const got = buildRegions([], new Map([[50, composite]]), new Map())
+    expect(regionAtPoint(got, 5, 100, 80)?.label).toBe('Fig. 12a')
+    expect(regionAtPoint(got, 5, 450, 80)?.label).toBe('Fig. 12b')
+    expect(regionAtPoint(got, 5, 100, 240)?.label).toBe('Fig. 12c')
+    expect(got.filter((r) => r.id === 12 && r.kind === 'figure').map((r) => r.panel)).toEqual([null, 'a', 'b', 'c'])
+  })
+
   it('同一张表只保留一块区域：有表格识别项就不再重复用解析出的表区域', () => {
     const merged = buildRegions([], new Map([[40, fig(8, 4, [0, 0, 10, 10], 40, 'table')]]), new Map([[40, tbl(40, 4, [40, 80, 500, 200], [41])]]))
     expect(merged.filter((r) => r.kind === 'table')).toHaveLength(1)

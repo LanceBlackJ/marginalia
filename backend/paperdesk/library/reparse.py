@@ -26,6 +26,7 @@ from ..context import AppContext
 from ..db import register_column, register_schema
 from ..jobs import JobCancelled, JobContext, JobManager
 from ..parsing import ocr
+from ..parsing.metadata import clean_author_list
 from ..parsing.pdf_parser import PARSER_VERSION, ParsedDoc, PdfError, parse_pdf
 from ..util import ApiError, utcnow
 from .importer import _store_parsed
@@ -156,6 +157,72 @@ def match_regions(old: list[dict], new: list[dict], label_key: str) -> dict[int,
         used_n.add(nid)
         out[oid] = nid
     return out
+
+
+def _rebind_cached_equation_regions(old: list[dict], new: list[dict], caches: dict, em: dict[int, int]) -> None:
+    """让合并后的公式继承旧公式的 LaTeX 缓存。
+
+    PDF 版式解析可能把一个横跨整行的公式拆成两个旧框：左框没有编号，
+    右框带编号。新版把它们合并成一个框后，普通的一对一匹配往往会把
+    新框分配给右框，导致左框已有的 LaTeX 缓存被误丢弃。这里仅对已有
+    有效 LaTeX 缓存的旧公式做一次“缓存优先”的位置重绑定：同页且有
+    明显重叠即可继承；旧公式没有编号、新公式有编号是允许的，因为这
+    正是合并拆分的典型形态。若目标原先被一个没有有效缓存的旧公式占用，
+    释放该占用，让真正有缓存的旧公式保住识别结果。
+    """
+    cached_rows = [
+        r for r in caches.get("equation_latex", [])
+        if r.get("latex") and r.get("status") not in ("pending", "running")
+    ]
+    if not cached_rows:
+        return
+    old_by_id = {r["id"]: r for r in old}
+    new_by_id = {r["id"]: r for r in new}
+    cached_ids = {r["equation_id"] for r in cached_rows}
+    cached_targets: set[int] = set()
+
+    for cache in cached_rows:
+        oid = cache["equation_id"]
+        source = old_by_id.get(oid)
+        if source is None:
+            continue
+        candidates: list[tuple[float, int]] = []
+        ob = _bbox(source)
+        oa = _area(ob)
+        for target in new:
+            if target["page"] != source["page"]:
+                continue
+            # 两边都有编号时必须一致；无编号的一半允许并入带编号的新公式。
+            if source.get("number") and target.get("number") and source["number"] != target["number"]:
+                continue
+            nb = _bbox(target)
+            inter = _inter(ob, nb)
+            if inter <= 0:
+                continue
+            na = _area(nb)
+            iou = inter / (oa + na - inter) if oa + na - inter > 0 else 0.0
+            covered = inter / oa if oa > 0 else 0.0
+            if iou < 0.10 and covered < 0.25:
+                continue
+            score = max(iou, 0.9 * covered)
+            if source.get("number") and source["number"] == target.get("number"):
+                score += 0.25
+            candidates.append((score, target["id"]))
+        if not candidates:
+            continue
+        candidates.sort(reverse=True)
+        nid = next((target_id for _score, target_id in candidates if target_id not in cached_targets), None)
+        if nid is None:
+            # 两个旧缓存都落在同一个合并公式上时只保留一个，避免 INSERT
+            # OR REPLACE 把结果来回覆盖。
+            continue
+        cached_targets.add(nid)
+        # 目标可能已被普通匹配分配给旧的无缓存公式；清掉该普通占用，
+        # 但不覆盖另一个已有有效缓存的来源。
+        for other, target_id in list(em.items()):
+            if target_id == nid and other != oid and other not in cached_ids:
+                del em[other]
+        em[oid] = nid
 
 
 def find_by_quote(quote: str | None, page: int | None, new: list[dict]) -> int | None:
@@ -431,9 +498,25 @@ def _refill_metadata(conn, paper_id: str, parsed: ParsedDoc) -> None:
         return
     md = parsed.metadata
     sets: dict[str, object] = {}
-    if md.title and _looks_like_filename(row["title"] or "") and md.title.strip() != (row["title"] or "").strip():
-        sets["title"] = md.title.strip()
-    if md.authors and not json.loads(row["authors_json"] or "[]"):
+    if md.title and md.title.strip() != (row["title"] or "").strip():
+        # PDF small-caps 标题在重新解析后可能只改变可见大小写；这种
+        # 变化不是用户重命名，且与旧标题逐词同义，可以安全同步到题录。
+        # 其它已经存在的题录标题仍保持不动，避免重解析覆盖用户/DOI
+        # 元数据。
+        old_title = re.sub(r"\s+", " ", row["title"] or "").strip()
+        new_title = re.sub(r"\s+", " ", md.title).strip()
+        if _looks_like_filename(old_title) or old_title.casefold() == new_title.casefold():
+            sets["title"] = new_title
+    existing_authors = json.loads(row["authors_json"] or "[]")
+    cleaned_authors = clean_author_list(existing_authors)
+    if cleaned_authors != existing_authors:
+        sets["authors_json"] = json.dumps(cleaned_authors, ensure_ascii=False)
+    # PDF 题录仍属于机器元数据时，以本次解析出的完整作者区为准，而
+    # 不只是“新名单更长才替换”。旧解析可能把机构续行粘成一个作者，
+    # 例如 ``Apple Washington``；它的数量反而会比正确名单更多。只有
+    # metadata_source 仍为 pdf 时进入这里，绝不覆盖用户或 Crossref
+    # 已确认的题录。
+    if md.authors and md.authors != cleaned_authors:
         sets["authors_json"] = json.dumps(md.authors, ensure_ascii=False)
     for col, val in (("year", md.year), ("venue", md.venue), ("doi", md.doi), ("abstract", md.abstract)):
         if val and not row[col]:
@@ -470,6 +553,17 @@ def _apply(app: AppContext, paper_id: str, parsed: ParsedDoc) -> dict:
         for t in ("paper_references", "reference_meta", "reference_resolutions"):  # 参考文献解析与匹配缓存：按新段落重新生成
             if _has_cols(conn, t, ("paper_id",)):
                 conn.execute(f"DELETE FROM {t} WHERE paper_id = ?", (paper_id,))
+        # 失败记录绑定的是旧段落/旧题注的哈希；重新解析后即使正文内容
+        # 变了，也不能把旧失败状态继续显示给用户。
+        if _has_cols(conn, "translation_failures", ("paper_id",)):
+            conn.execute("DELETE FROM translation_failures WHERE paper_id = ?", (paper_id,))
+        # 质量复核的 item_key/source_hash 也绑定旧段落、旧题注和旧公式；
+        # 重新解析后全部作废，待新的解析结果重新送入复核，避免界面沿用
+        # 已经不对应原文的“已核对”状态。
+        if _has_cols(conn, "quality_review_items", ("paper_id",)):
+            conn.execute("DELETE FROM quality_review_items WHERE paper_id = ?", (paper_id,))
+        if _has_cols(conn, "paper_quality_reviews", ("paper_id",)):
+            conn.execute("DELETE FROM paper_quality_reviews WHERE paper_id = ?", (paper_id,))
         _store_parsed(conn, paper_id, parsed)
         conn.execute(
             "UPDATE papers SET language = ?, parse_error = ?, page_count = ? WHERE id = ?",
@@ -485,9 +579,27 @@ def _apply(app: AppContext, paper_id: str, parsed: ParsedDoc) -> dict:
         om = map_passages(old["passages"], new_passages)
         fm = match_regions(old["figures"], new_figs, "label")
         em = match_regions(old["equations"], new_eqs, "number")
+        _rebind_cached_equation_regions(old["equations"], new_eqs, caches, em)
 
         # 3) 缓存重新关联
         _restore_cache_rows(conn, paper_id, caches, om, fm, em, {f["id"] for f in new_figs}, {e["id"] for e in new_eqs}, stats)
+        # 旧版本曾把“图注里的 Table N”误当成表格，留下了不再对应真实表格的
+        # table_analysis 缓存。它们不会被当前 tables_for() 展示，但会污染任务统计
+        # 和后续重建；重新解析后只保留当前解析出的 table 实体题注缓存。
+        valid_table_caps = {
+            r["caption_ord"] for r in conn.execute(
+                "SELECT caption_ord FROM figures WHERE paper_id = ? AND kind = 'table' AND caption_ord IS NOT NULL",
+                (paper_id,),
+            )
+        }
+        if valid_table_caps:
+            placeholders = ",".join("?" * len(valid_table_caps))
+            conn.execute(
+                f"DELETE FROM table_analysis WHERE paper_id = ? AND caption_ord NOT IN ({placeholders})",
+                (paper_id, *sorted(valid_table_caps)),
+            )
+        else:
+            conn.execute("DELETE FROM table_analysis WHERE paper_id = ?", (paper_id,))
 
         # 4) 用户数据重映射
         notes = {"total": 0, "mapped": 0, "stale": 0}
@@ -661,7 +773,7 @@ def _parse_for(ctx: JobContext, paper_id: str, base: float, span: float, force: 
 
     from . import layout_boxes
 
-    from ..parsing.parse_best import parse_with_mineru
+    from ..parsing.parse_best import _repair_side_by_side_captions, _restore_section_prefixes, parse_with_mineru
 
     hints = layout_ai.load_hints(app, paper_id)  # 视觉模型对每页的版面划分（没有就走规则）
     try:
@@ -671,7 +783,9 @@ def _parse_for(ctx: JobContext, paper_id: str, base: float, span: float, force: 
     if parsed is None:
         model_boxes = layout_boxes.ensure(app, paper_id, path, lambda m: ctx.progress(base + 0.05 * span, m), ctx.check_cancelled)  # 本地版面模型：表格/图/公式的框
         try:
-            parsed = parse_pdf(path, layout_hints=hints, model_boxes=model_boxes)
+            parsed = _repair_side_by_side_captions(
+                _restore_section_prefixes(parse_pdf(path, layout_hints=hints, model_boxes=model_boxes), path), path
+            )
         except PdfError as exc:
             raise ApiError("parse_failed", f"重新解析失败，原有数据保持不变：{exc}") from exc
     if parsed.needs_ocr:
@@ -684,7 +798,11 @@ def _parse_for(ctx: JobContext, paper_id: str, base: float, span: float, force: 
                 ctx.check_cancelled()
                 spans[pno] = ocr.ocr_page(path, pno)
                 ctx.progress(base + (0.05 + 0.75 * i / len(parsed.needs_ocr)) * span, f"识别扫描页 {i}/{len(parsed.needs_ocr)}")
-            parsed = parse_pdf(path, ocr_pages=spans, layout_hints=hints, model_boxes=model_boxes)
+            parsed = _repair_side_by_side_captions(
+                _restore_section_prefixes(
+                    parse_pdf(path, ocr_pages=spans, layout_hints=hints, model_boxes=model_boxes), path
+                ), path
+            )
     if old_n and not parsed.passages:
         raise ApiError("parse_failed", "新的解析没有得到任何文字，原有数据保持不变。")
     if not force and old_n >= 20 and len(parsed.passages) < 0.4 * old_n:

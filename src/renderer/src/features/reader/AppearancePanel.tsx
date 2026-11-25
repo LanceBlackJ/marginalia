@@ -167,10 +167,10 @@ export function AppearancePanel({ open, onClose }: { open: boolean; onClose: () 
         />
       </Row>
       <div className="pd-ap-switches">
-        <Switch checked={p.hoverTranslate} onChange={(v) => p.set({ hoverTranslate: v })} label="PDF 上悬停段落显示译文" />
         <Switch checked={p.smartLayer} onChange={(v) => p.set({ smartLayer: v })} label="PDF 上显示公式/图/表角标与页边标记" />
         <Switch checked={p.cropMargins} onChange={(v) => p.set({ cropMargins: v })} label="PDF 裁掉左右白边" />
       </div>
+      <div className="pd-ap-hint">PDF 中的翻译、解释、笔记、复制和搜索请在正文上右键选择。</div>
       {!dark && <div className="pd-ap-hint">PDF 页面的处理只在深灰、夜间主题下生效。</div>}
     </div>
   )

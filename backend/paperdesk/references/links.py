@@ -60,7 +60,7 @@ def link_markers(pdf: Path, passages: list[dict], entries: list[dict], style: st
     for p in passages:
         if p["kind"] == "reference" and p["ord"] in ref_index:
             refs_by_page.setdefault(p["page"], []).append(p)
-        elif p["kind"] in ("paragraph", "caption", "front"):
+        elif p["kind"] in ("paragraph", "caption", "front", "footnote"):
             body_by_page.setdefault(p["page"], []).append(p)
     found: dict[int, list[tuple[float, float, str, list[int], bool]]] = {}  # ord → [(y, x, 文字, refs, 是否紧贴在词后的上标)]
     try:

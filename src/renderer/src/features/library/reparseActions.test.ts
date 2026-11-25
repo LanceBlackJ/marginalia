@@ -27,6 +27,12 @@ describe('重新解析之后文字视图要重新读取', () => {
     expect(load).toHaveBeenCalledWith('p1')
   })
 
+  it('无论成功还是失败都会通知阅读页解除旧结果遮罩', async () => {
+    const finished = vi.fn()
+    await reparsePapers(['p1'], { onFinished: finished })
+    expect(finished).toHaveBeenCalledWith('p1', true)
+  })
+
   it('正显示的是别的论文：不去动它', async () => {
     textState.paperId = 'other'
     await reparsePapers(['p1'])

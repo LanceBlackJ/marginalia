@@ -67,6 +67,42 @@ export function tidySpaces(text: string): string {
     .trim()
 }
 
+/** 翻译结果的显示层兜底：后端已经清洗过的译文仍可能来自旧缓存或离线响应，
+ * 因此在渲染前再去掉模型插入的中英文边界空格；英文短语内部空格保留。 */
+export function tidyTranslation(text: string): string {
+  const cjk = '[\\u3400-\\u4dbf\\u4e00-\\u9fff\\u3000-\\u303f\\uff00-\\uffef]'
+  let t = String(text || '').replace(/[\u00a0\u3000]/g, ' ')
+  t = t.replace(new RegExp(`(?<=${cjk})[ \\t]+(?=${cjk})`, 'g'), '')
+  t = t.replace(/[ \t]+(?=[，。；：！？、,.!?;:）】》」”’])/g, '')
+  t = t.replace(new RegExp(`(?<=${cjk})[ \\t]+(?=[A-Za-z0-9])`, 'g'), '')
+  t = t.replace(new RegExp(`(?<=[A-Za-z0-9])[ \t]+(?=${cjk})`, 'g'), '')
+  t = t.replace(/[ \t]+(?=[)\]}])/g, '').replace(/(?<=[(\[{])[ \t]+/g, '')
+  t = t.replace(/([)\]}])[ \t]+(?=[\u3400-\u9fff])/g, '$1')
+  return t.replace(/[ \t]{2,}/g, ' ')
+}
+
+// PDF/MinerU 有时会把同一行里的下一个项目符号并进上一段。这个规则与后端
+// datablocks.split_bullet_text 保持一致，供旧缓存的显示层先恢复列表结构。
+const INLINE_LIST_BULLET_RE = /[•◦▪‣]\s+(?=[A-Za-zÀ-ÖØ-öø-ÿ一-鿿])/gu
+
+export function splitBulletText(text: string): string[] {
+  const s = String(text || '')
+  const starts: number[] = []
+  for (const m of s.matchAll(INLINE_LIST_BULLET_RE)) {
+    const at = m.index ?? 0
+    const before = s.slice(0, at).trimEnd()
+    if (!before || /[.!?。！？:;；]$/.test(before)) starts.push(at)
+  }
+  if (starts.length === 0 || (starts.length === 1 && starts[0] === 0)) return [s]
+  const cuts = starts[0] === 0 ? starts : [0, ...starts]
+  const out: string[] = []
+  for (let i = 0; i < cuts.length; i++) {
+    const part = s.slice(cuts[i], cuts[i + 1] ?? s.length).trim()
+    if (part) out.push(part)
+  }
+  return out.length > 0 ? out : [s]
+}
+
 /** 段落的显示文字：去坏字符、接上断词、整理空白。 */
 export function cleanDisplay(text: string): string {
   return tidySpaces(dehyphenate(tidySpaces(stripBroken(text))))
