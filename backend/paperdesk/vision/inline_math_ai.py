@@ -26,12 +26,15 @@ from ..context import AppContext
 from ..db import register_schema
 from ..jobs import JobContext, JobManager
 from ..llmjson import extract_json
+from ..parsing import inline_math
 from ..util import ApiError, dumps, loads, utcnow
 from . import formula, math_local
 from .images import crop_png
 
 JOB_TYPE = "inline_math_ai"
 LOCAL_MODEL = "texify"
+INLINE_CHECK_VERSION = 3
+INLINE_MODEL_TAG = f"|inline-v{INLINE_CHECK_VERSION}"
 log = logging.getLogger(__name__)
 BATCH = 6
 DPI = 220
@@ -51,12 +54,13 @@ CREATE TABLE IF NOT EXISTS inline_math_ai (
 """)
 
 SYSTEM = (
-    "你是严谨的数学公式转写器。下面有若干张编号的小图，每张是论文正文行内的一小段公式（可能带上下标、重音点、范数、集合、分式、根号）。\n"
+    "你是严谨的数学公式转写器。下面有若干张编号的小图，每张是论文正文行内的一小段公式（可能带上下标、重音点、范数、集合、分式、根号）。图像可能包含公式所在的整行或一小段上下文；只核对目标公式，不要把旁边的英文正文转成公式。\n"
     "要求：\n"
     "1. 只转写图里的内容，不要补充图里没有的符号，不要解释。\n"
     "2. 每张图输出一项；latex 里不要加 $ 符号。\n"
     "3. 看不清、或图里只有半截公式时，不要猜：该项的 latex 写成空字符串。\n"
-    "4. 只输出 JSON：{\"items\":[{\"n\":1,\"latex\":\"...\"}]}。"
+    "4. 如果题目附带了当前 TeX，它只是待核对的旧结果；必须以图片为准，发现错误就改正。\n"
+    "5. 只输出 JSON：{\"items\":[{\"n\":1,\"latex\":\"...\"}]}。"
 )
 
 
@@ -68,6 +72,7 @@ def cand_key(page: int, bbox: list[float], src: str) -> str:
 _CMD = re.compile(r"\\[A-Za-z]+")
 _FUNC_CMD = re.compile(r"\\(max|min|log|ln|exp|sin|cos|tan|sup|inf|lim|det|arg|dim|sinh|cosh|tanh)(?![A-Za-z])")
 _ASCII_ALNUM = re.compile(r"[A-Za-z0-9]")
+_INLINE_MATH_MARKER = re.compile(r"[\\_^=+\-−≤≥≠≈∈∉∀∃∂∇√∞×÷±*/{}()[\]|]|[α-ωΑ-Ω]")
 
 
 def _bare(tex: str) -> str:
@@ -92,7 +97,12 @@ def plausible(src: str, tex: str) -> tuple[bool, str]:
     n = sum(want.values())
     if missing > (1 if n >= 4 else 0):
         return False, f"原文里的 {missing} 个字母数字在转写结果里找不到"
-    if extra > 3:
+    # A visual transcription must not invent even one ASCII letter/digit.
+    # The old tolerance accepted results such as
+    # ``y ~ p_theta(\\mathrm{p}`` for a source ending at ``p_theta(``.
+    # Missing one glyph can still be caused by PDF extraction; invented glyphs
+    # are never safe to put into the reader.
+    if extra > 0:
         return False, f"转写结果里多出 {extra} 个原文里没有的字母数字"
     return True, ""
 
@@ -105,17 +115,81 @@ def tidy(tex: str, src: str) -> str:
     return t
 
 
+def _is_formula_candidate(src: str, tex: str = "") -> bool:
+    """Reject obvious text fragments before spending a vision request.
+
+    The PDF font pass intentionally errs on the side of recall, so a prose
+    article (``a``), a lone variable (``G``/``k``), or a brace fragment can
+    arrive in ``math_json``.  Those must stay ordinary text: asking a vision
+    model to render them creates false equations and makes the article look
+    corrupted.  Expressions with an operator, script, Greek symbol, or TeX
+    command remain candidates even when their text layer is imperfect.
+    """
+    value = " ".join(str(src or "").split()).strip()
+    if not value:
+        return False
+    if re.fullmatch(r"[A-Za-z]", value):
+        return False
+    if not re.search(r"[A-Za-z0-9α-ωΑ-Ω]", value):
+        return False
+    if not _INLINE_MATH_MARKER.search(value) and not _INLINE_MATH_MARKER.search(str(tex or "")):
+        return False
+    # A clipped text-layer run is not a formula candidate. For example,
+    # ``y ∼ pθ(`` is only the first half of an expression continued later.
+    if re.search(r"(?:[=+\-−×÷*/∼~<>≤≥]|[([{])\s*$", value):
+        return False
+    # Display equations are sometimes copied into the text layer with a
+    # space inserted between a symbol and its argument/name (``V (s)``,
+    # ``V old(s)``). These are layout fragments, not standalone formulas.
+    if re.search(r"\b[A-Za-z]\s+\(", value) or re.search(r"\b[A-Za-z]\s+[A-Za-z]+\s*\(", value):
+        return False
+    # A simple function-like run that already has identical TeX is complete;
+    # do not send ordinary variable descriptions such as ``N(s)`` to vision.
+    if tex and tex.strip() == value and re.fullmatch(r"[A-Za-z]{1,3}\s*\([^)]{1,8}\)", value):
+        return False
+    # Angle-bracket prose labels such as ``<head entity, relation, tail
+    # entity>`` are data notation, not a compact mathematical expression.
+    if value.startswith("<") and value.endswith(">") and re.search(r"[A-Za-z]{2,}\s+[A-Za-z]{2,}", value):
+        return False
+    return True
+
+
 def _candidates(app: AppContext, paper_id: str) -> list[dict]:
-    """[{ord, idx, key, page, bbox, src}]：所有 tex 为空的候选。"""
+    """[{ord, idx, page, bbox, src, current}]：解析器公式和文字层裸 TeX 都必须复核。
+
+    有些 PDF 把 ``p_\\theta(x)`` 留在正文文字层，却没有写入 math_json；这类公式没有独立
+    字符坐标，只能先使用所属段落框作为视觉上下文，复核通过后再持久化为正式 math_json。
+    """
     out: list[dict] = []
     with app.db.session() as conn:
-        rows = conn.execute("SELECT ord, math_json FROM passages WHERE paper_id = ? AND math_json IS NOT NULL ORDER BY ord", (paper_id,)).fetchall()
+        rows = conn.execute(
+            "SELECT ord, page, x0, y0, x1, y1, text, math_json, kind FROM passages "
+            "WHERE paper_id = ? AND text IS NOT NULL ORDER BY ord", (paper_id,)
+        ).fetchall()
     for r in rows:
-        for i, m in enumerate(loads(r["math_json"], [])):
-            if m.get("tex") or not m.get("bbox") or not m.get("page"):
+        # Figure/table text and bibliography entries often contain broken
+        # font-encoded TeX (for example every letter in a figure screenshot
+        # becomes ``\\bar{W}``).  They are not body inline mathematics and
+        # must never enter the formula queue.
+        # Display equations have their own visual-recognition pipeline.  The
+        # text layer often exposes their numerator/denominator fragments as
+        # fake inline runs (``N(s)``, ``V(s)``, etc.); sending those fragments
+        # to the inline queue creates misleading failures and can duplicate a
+        # block equation in the reader.  Only paragraph/caption/front text is
+        # eligible here.
+        if r["kind"] in ("figure_text", "reference", "formula"):
+            continue
+        stored = loads(r["math_json"], []) if r["math_json"] else []
+        runs = inline_math.math_runs_for_text(r["text"], stored)
+        for i, m in enumerate(runs):
+            src = str(m.get("src") or "").strip()
+            if not _is_formula_candidate(src, str(m.get("tex") or "")):
                 continue
-            out.append({"ord": r["ord"], "idx": i, "key": cand_key(m["page"], m["bbox"], m["src"]), "page": m["page"], "bbox": m["bbox"], "src": m["src"],
-                        "line": m.get("line")})
+            bbox = m.get("bbox") or [r["x0"], r["y0"], r["x1"], r["y1"]]
+            page = int(m.get("page") or r["page"])
+            stored_idx = next((j for j, old in enumerate(stored) if old.get("src") == src), -1)
+            out.append({"ord": r["ord"], "idx": stored_idx, "key": cand_key(page, bbox, src), "page": page, "bbox": bbox, "src": src,
+                        "line": m.get("line") or bbox, "current": m.get("tex") or ""})
     return out
 
 
@@ -134,10 +208,18 @@ def _vlm_ready(app: AppContext) -> bool:
 
 
 def _needs_work(hit: dict | None, vlm_ready: bool) -> bool:
-    """这个候选还要不要处理：没处理过；或者只被本地模型试过且没认出来（status 不是 ok、model 是 texify），而现在视觉模型可用了，就再让视觉模型试一次。"""
+    """已有本地/旧版本结果也要交给当前视觉模型复核；视觉复核通过后才算完成。"""
     if hit is None:
         return True
-    return bool(vlm_ready and hit["status"] != "ok" and hit.get("model") == LOCAL_MODEL)
+    if not vlm_ready:
+        return False
+    model = str(hit.get("model") or "")
+    if INLINE_MODEL_TAG in model:
+        # A current-model failure is a completed decision to leave the
+        # original text visible.  Do not enqueue it forever on every article
+        # open; an explicit re-run can still replace the cache.
+        return False
+    return hit.get("status") != "ok" or INLINE_MODEL_TAG not in model
 
 
 def _apply(app: AppContext, paper_id: str, cands: list[dict], cache: dict[str, dict]) -> int:
@@ -145,7 +227,7 @@ def _apply(app: AppContext, paper_id: str, cands: list[dict], cache: dict[str, d
     by_ord: dict[int, list[dict]] = {}
     for c in cands:
         hit = cache.get(c["key"])
-        if hit and hit["status"] == "ok" and hit["tex"]:
+        if hit and hit["status"] == "ok" and hit["tex"] and INLINE_MODEL_TAG in str(hit.get("model") or ""):
             by_ord.setdefault(c["ord"], []).append({**c, "tex": hit["tex"]})
     n = 0
     with app.db.session() as conn:
@@ -155,10 +237,21 @@ def _apply(app: AppContext, paper_id: str, cands: list[dict], cache: dict[str, d
                 continue
             arr = loads(row["math_json"], [])
             for it in items:
-                if it["idx"] < len(arr) and not arr[it["idx"]].get("tex") and arr[it["idx"]].get("src") == it["src"]:
-                    arr[it["idx"]]["tex"] = it["tex"]
+                if it["idx"] >= 0 and it["idx"] < len(arr) and arr[it["idx"]].get("src") == it["src"]:
+                    old = arr[it["idx"]].get("tex") or ""
+                    if old != it["tex"]:
+                        arr[it["idx"]]["tex"] = it["tex"]
+                        arr[it["idx"]].pop("parts", None)  # 整条公式识别出来了，不再需要小簇兜底
                     arr[it["idx"]]["ai"] = True
-                    arr[it["idx"]].pop("parts", None)  # 整条公式识别出来了，不再需要小簇兜底
+                    arr[it["idx"]]["ai_checked"] = True
+                    arr[it["idx"]]["ai_model"] = INLINE_MODEL_TAG
+                    n += 1
+                elif it["idx"] < 0 and it["tex"] and not any(x.get("src") == it["src"] for x in arr):
+                    # 文字层裸 TeX 没有原始 math_json 条目；视觉核对后补成可追踪的行内公式。
+                    arr.append({"src": it["src"], "tex": it["tex"], "page": it["page"], "bbox": it["bbox"],
+                                "line": it.get("line") or it["bbox"], "ai": True,
+                                "ai_checked": INLINE_MODEL_TAG in str(hit.get("model") or ""),
+                                "ai_model": INLINE_MODEL_TAG})
                     n += 1
             conn.execute("UPDATE passages SET math_json = ? WHERE paper_id = ? AND ord = ?", (dumps(arr), paper_id, ord_))
     return n
@@ -342,7 +435,9 @@ async def _recognize(app: AppContext, ctx: JobContext, paper_id: str) -> dict:
     todo = [c for c in _candidates(app, paper_id) if _needs_work(cache.get(c["key"]), ready)]
     ok = bad = disagreed = local_ok = 0
     if math_local.available():
-        fresh = [c for c in todo if c["key"] not in cache]  # 本地模型没试过的
+        # 已有解析结果的候选不能再走本地模型，否则它会绕过视觉复核；
+        # 只有完全没有缓存且没有现成 TeX 的项目才用本地模型预识别。
+        fresh = [c for c in todo if c["key"] not in cache and not c.get("current")]  # 本地模型没试过的
         if fresh:
             try:
                 got = await asyncio.to_thread(local_pass, app, ctx, paper_id, fresh)
@@ -355,16 +450,16 @@ async def _recognize(app: AppContext, ctx: JobContext, paper_id: str) -> dict:
             _save_rows(app, rows)
             local_ok = sum(1 for r in rows if r[3] == "ok")
         cache = _cache(app, paper_id)
-        todo = [c for c in todo if cache.get(c["key"], {}).get("status") != "ok"]  # 本地认出来的不再问视觉模型
+        # 本地结果只是候选，视觉模型可用时仍然要复核；只有没有视觉模型时才在下面停止。
     if not ready:
         todo = []  # 没有视觉模型：本地没认出来的保持原文字，不缓存成最终失败（以后配好视觉模型会再试一次）
     for start in range(0, len(todo), BATCH):
         ctx.check_cancelled()
         group = todo[start:start + BATCH]
         pngs = [crop_png(app, paper_id, c["page"], tuple(c["bbox"]), DPI, pad=3.0) for c in group]
-        content: list[dict] = [{"type": "text", "text": f"共 {len(group)} 张图。每张图后面附有 PDF 文字层提取出的文字，仅供参考，可能错乱，以图为准。"}]
+        content: list[dict] = [{"type": "text", "text": f"共 {len(group)} 张图。每张图后面附有 PDF 文字层提取出的文字和当前 TeX，仅供参考，可能错乱，以图为准。"}]
         for k, (c, png) in enumerate(zip(group, pngs), 1):
-            content.append({"type": "text", "text": f"图 {k}（提取出的文字：{c['src']}）"})
+            content.append({"type": "text", "text": f"图 {k}（提取出的文字：{c['src']}；当前 TeX：{c.get('current') or '无'}）"})
             content.append(image_part(png))
         messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": content}]
         for m in models:
@@ -384,7 +479,7 @@ async def _recognize(app: AppContext, ctx: JobContext, paper_id: str) -> dict:
             answers = [(m, tidy(r.get(k, ""), c["src"])) for m, r in zip(models, replies) if r is not None]
             tex, why = await decide(service, provider, models[0], paper_id, png, c["src"], answers) if got_any else (None, "")
             disagreed += bool(why and "不一致" in why)
-            rows.append((paper_id, c["key"], tex, "ok" if tex else "failed", "+".join(models), utcnow()))
+            rows.append((paper_id, c["key"], tex, "ok" if tex else "failed", "+".join(models) + INLINE_MODEL_TAG, utcnow()))
             ok += bool(tex)
             bad += not tex
         _save_rows(app, rows)

@@ -15,6 +15,7 @@ export interface EquationInfo {
   status: 'none' | 'ok' | 'review' | 'failed'
   warnings: string[]
   error: string | null
+  model: string | null
 }
 
 export interface EqProgress {
@@ -40,7 +41,8 @@ export function mergeEquations(list: EquationItem[], res: EquationsLatex | null)
       confidence: r?.confidence ?? null,
       status: r?.status ?? 'none',
       warnings: r?.warnings ?? [],
-      error: r?.error ?? null
+      error: r?.error ?? null,
+      model: r?.model ?? null
     })
   }
   return out

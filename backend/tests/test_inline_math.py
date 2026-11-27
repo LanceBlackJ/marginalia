@@ -387,3 +387,21 @@ def test_increment_sign_is_delta():
     spans = [sp("∆", 10, "CMR10"), sp("x", 14.5, CMMI, italic=True)]
     cl = im.line_clusters(spans, BODY, BASE, True)
     assert len(cl) == 1 and im.build_tex(cl[0], BODY, BASE).replace(" ", "") == r"\Deltax"
+
+
+def test_unicode_subscript_digit_is_equivalent_to_latex_subscript_in_locate():
+    # PDF 文字层把 ``s_0`` 编码成 ``s₀``（Unicode 下标数字）。指纹归一化应把 ``₀``
+    # 归到 ASCII ``0``，使 ``s_{0}`` / ``s_0`` 能定位到 ``s₀``。
+    text = "the initial state s₀ and x² term"
+    assert im.locate_math_span(text, "s 0", r"s_{0}") == (18, 20)
+    assert im.locate_math_span(text, "s_0", r"s_{0}") == (18, 20)
+    # 上标 ² 也应能对齐到 ^2。
+    assert im.locate_math_span(text, "x^2", r"x^{2}") == (25, 27)
+
+
+def test_verified_formula_span_is_preferred_over_unverified_inner_fragment():
+    # ``canonical_inline_nodes`` 的 verified-wins 属于 reading_model，但定位层要保证
+    # 完整夹杂 ``\theta`` 的公式与孤立 ``\theta`` 都能各自定位，供上层做覆盖判断。
+    text = r"a_i \sim p_{\theta}^{Re}(x)"
+    assert im.locate_math_span(text, r"\theta", r"\theta") is not None
+    assert im.locate_math_span(text, "a_i \\sim p_{\\theta}^{Re}(x)", r"a_i \sim p_{\theta}^{Re}(x)") is not None

@@ -202,6 +202,12 @@
   text-align: justify;
   text-justify: inter-word;
 }
+/* 中文译文与作者-年份引用混排时不要拉伸字间空白；引用仍可在
+   空格处自然断行，不会为了把整组引用塞进一行留下大洞。 */
+:root[data-justify='true'] .pd-tp-p--cjk {
+  text-align: left;
+  text-justify: auto;
+}
   :root[data-indent='true'] .pd-tp:not(.pd-tp--caption):not(.pd-tp--table):not(.pd-tp--ref):not(.pd-tp--figtext):not(.pd-tp--aside):not(.pd-tp--footnote) .pd-tp-p {
   text-indent: 2em;
 }

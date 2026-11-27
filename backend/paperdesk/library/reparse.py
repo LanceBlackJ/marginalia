@@ -521,8 +521,10 @@ def _refill_metadata(conn, paper_id: str, parsed: ParsedDoc) -> None:
     for col, val in (("year", md.year), ("venue", md.venue), ("doi", md.doi), ("abstract", md.abstract)):
         if val and not row[col]:
             sets[col] = val
-    if md.venue and row["venue"] and row["venue"] != md.venue and row["venue"].startswith(md.venue):
-        sets["venue"] = md.venue  # 旧版把“刊名, 年, 卷(期): 页码”整串当成来源，只留刊名
+    if md.venue and row["venue"] and row["venue"] != md.venue:
+        old_venue = re.sub(r"(?<=\d)\s+(?=(?:st|nd|rd|th)\b)", "", row["venue"], flags=re.I)
+        if row["venue"].startswith(md.venue) or old_venue == md.venue:
+            sets["venue"] = md.venue  # 旧版可能把刊名、年份或序数后缀拆错，只保留本次解析出的刊名
     if sets:
         conn.execute(f"UPDATE papers SET {', '.join(k + ' = ?' for k in sets)} WHERE id = ?", (*sets.values(), paper_id))
 
@@ -537,7 +539,7 @@ def _apply(app: AppContext, paper_id: str, parsed: ParsedDoc) -> dict:
         old = {t: _rows(conn, f"SELECT * FROM {t} WHERE paper_id = ?", paper_id) for t in DERIVED}
         caches = {t: _rows(conn, f"SELECT * FROM {t} WHERE paper_id = ?", paper_id) for t in CACHES if _has_cols(conn, t, ("paper_id",))}
         prow = conn.execute(
-            "SELECT parse_error, language, page_count, parser_version, reading_state_json FROM papers WHERE id = ?", (paper_id,)
+            "SELECT parse_error, language, page_count, parser_version, reading_state_json, metadata_source, abstract FROM papers WHERE id = ?", (paper_id,)
         ).fetchone()
         if prow is None:
             raise ApiError("not_found", "论文不存在", 404)
@@ -571,6 +573,13 @@ def _apply(app: AppContext, paper_id: str, parsed: ParsedDoc) -> dict:
         )
 
         _refill_metadata(conn, paper_id, parsed)
+        # Refresh PDF-derived metadata when the parser has fixed a real text
+        # extraction error. User/Crossref metadata is left untouched.
+        if parsed.metadata.abstract and prow["metadata_source"] == "pdf":
+            old_abstract = str(prow["abstract"] or "")
+            new_abstract = str(parsed.metadata.abstract)
+            if "�" in old_abstract or len(new_abstract) > len(old_abstract) + 20:
+                conn.execute("UPDATE papers SET abstract = ? WHERE id = ?", (new_abstract, paper_id))
 
         # 2) 新旧对应
         new_passages = _rows(conn, "SELECT ord, page, kind, text, x0, y0, x1, y1 FROM passages WHERE paper_id = ?", paper_id)
@@ -817,24 +826,40 @@ def _after(app: AppContext, ids: list[str], reparsed: bool = True) -> None:
     """和导入后一样的自动处理：已配置嵌入模型就重建语义索引；开了自动分析就启动公式识别与表格还原。不重做整体分析（它的证据已重映射）。"""
     from ..ai import settings as ai_settings
     from ..util import ApiError as _Err
+    from ..references import store as reference_store
 
-    cfg = ai_settings.public_settings(app)
-    if not cfg["configured"]:
-        return
-    from ..ai import embeddings
-
+    # 重新解析会清空按段落生成的参考文献缓存。它不依赖 AI，必须在
+    # 解析完成后立即重建，否则界面会把组合引用显示成“只有部分候选”。
     for pid in ids:
         try:
-            embeddings.enqueue_embedding(app, pid)
-        except _Err:
+            reference_store.load_references(app, pid)
+        except Exception:  # noqa: BLE001  单篇参考文献异常不能阻塞整批解析
             pass
-        if cfg["auto_analyze"]:
-            from . import processing
+
+    cfg = ai_settings.public_settings(app)
+    from . import processing
+
+    for pid in ids:
+        # Embeddings need a configured embedding model.  Formula/table/inline
+        # processing is deliberately delegated to start_auto below: it knows
+        # how to use the visual model (or the local fallback) and is also
+        # idempotent when the API key was configured after the reparse.
+        if cfg["configured"]:
+            from ..ai import embeddings
 
             try:
-                processing.start_auto(app, pid)
+                embeddings.enqueue_embedding(app, pid)
             except _Err:
                 pass
+        try:
+            # Do not gate this on the current settings snapshot.  A reparse
+            # can finish just before the user enters an API key; when the
+            # processing endpoint is subsequently called, this same path
+            # must be able to queue the now-missing formula review.  With no
+            # available engine start_auto is a safe no-op for that step.
+            processing.start_auto(app, pid)
+        except _Err:
+            pass
 
 
 def handle_reparse(ctx: JobContext) -> dict:

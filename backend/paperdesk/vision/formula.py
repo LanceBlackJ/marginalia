@@ -15,6 +15,9 @@ from ..llmjson import extract_json
 from ..util import ApiError, dumps, loads, utcnow
 from .images import crop_png
 
+FORMULA_CHECK_VERSION = 2
+FORMULA_MODEL_TAG = f"|formula-v{FORMULA_CHECK_VERSION}"
+
 TRANSCRIBE_SYSTEM = (
     "你是严谨的数学公式转写器。把图片里的数学公式转写成 LaTeX。\n"
     "要求：\n"
@@ -218,7 +221,9 @@ async def transcribe_equation(app: AppContext, paper_id: str, equation_id: int, 
     eq = load_equation(app, paper_id, equation_id)
     if not force:
         hit = get_cached(app, equation_id)
-        if hit and hit["status"] == "ok":
+        # 旧版 MinerU、本地解析和旧视觉结果都不能绕过当前复核流程。
+        # 只有带有当前复核版本标记的结果才允许直接复用。
+        if hit and hit["status"] in ("ok", "review") and hit.get("latex") and str(hit.get("model") or "").endswith(FORMULA_MODEL_TAG):
             return {**hit, "cached": True}
     service = AIService(app)
     provider, cfg = service.provider()
@@ -279,10 +284,10 @@ async def transcribe_equation(app: AppContext, paper_id: str, equation_id: int, 
             "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(equation_id) DO UPDATE SET latex=excluded.latex, "
             "confidence=excluded.confidence, status=excluded.status, warnings_json=excluded.warnings_json, "
             "error=excluded.error, model=excluded.model, created_at=excluded.created_at",
-            (equation_id, paper_id, latex or None, confidence, status, dumps(warnings), error, choice.model, utcnow()),
+            (equation_id, paper_id, latex or None, confidence, status, dumps(warnings), error, choice.model + FORMULA_MODEL_TAG, utcnow()),
         )
     return {"equation_id": equation_id, "latex": latex or None, "confidence": confidence, "status": status,
-            "warnings": warnings, "error": error, "model": choice.model, "cached": False}
+            "warnings": warnings, "error": error, "model": choice.model + FORMULA_MODEL_TAG, "cached": False}
 
 
 def locate_equation(app: AppContext, paper_id: str, *, page: int | None, text: str | None, bbox: list[float] | None) -> dict:

@@ -110,6 +110,29 @@ function isOrphanMathItem(items: TextItem[], index: number): boolean {
   return prev?.kind === 'formula' || next?.kind === 'formula'
 }
 
+/**
+ * MinerU/PDF text extraction can split a multi-line figure/table caption into
+ * `caption` + `paragraph`.  The second line is not body text: it sits directly
+ * under the caption, in the same column, and the real body starts lower down.
+ * Keep it as a second part of the caption passage so its translation remains
+ * attached to the same figure/table and so it cannot be inserted into a
+ * paragraph that is continuing around the float.
+ */
+function isCaptionContinuation(prev: TextItem, next: TextItem, floatingCaptionOrds?: Set<number>): boolean {
+  if (prev.kind !== 'caption' || next.kind !== 'paragraph') return false
+  // Do not infer this from geometry alone: an ordinary paragraph can start
+  // close under a one-line caption.  The caller supplies the captions that
+  // have a real figure/table entity, which makes this rule safe for old PDFs.
+  if (!floatingCaptionOrds?.has(prev.ord)) return false
+  if (prev.page !== next.page) return false
+  if (prev.section_id && next.section_id && prev.section_id !== next.section_id) return false
+  const gap = next.bbox[1] - prev.bbox[3]
+  if (gap < -3 || gap > 18) return false
+  const overlap = Math.min(prev.bbox[2], next.bbox[2]) - Math.max(prev.bbox[0], next.bbox[0])
+  const minWidth = Math.min(prev.bbox[2] - prev.bbox[0], next.bbox[2] - next.bbox[0])
+  return overlap > 0 && minWidth > 0 && overlap / minWidth >= 0.45
+}
+
 export function continuesAcrossPage(prev: TextItem, next: TextItem): boolean {
   if (prev.kind !== 'paragraph' || next.kind !== 'paragraph') return false
   if (next.page < prev.page) return false
@@ -124,7 +147,7 @@ export function continuesAcrossPage(prev: TextItem, next: TextItem): boolean {
   return prev.text.trim().length >= 80 && crossesPageOrColumn(prev, next) && /^\s*\p{Lu}\p{Ll}+[\s,]/u.test(next.text)
 }
 
-export function buildDoc(items: TextItem[], outline: OutlineItem[], opts: { showNoise: boolean; raw?: boolean }): TextDoc {
+export function buildDoc(items: TextItem[], outline: OutlineItem[], opts: { showNoise: boolean; raw?: boolean; floatingCaptionOrds?: Set<number> }): TextDoc {
   const levels = headingLevels(outline)
   const repairedItems = repairOrphanMathItems(items)
   const split = opts.raw ? { front: null, abstract: [] as TextItem[], rest: repairedItems } : splitFront(repairedItems)
@@ -177,6 +200,19 @@ export function buildDoc(items: TextItem[], outline: OutlineItem[], opts: { show
       references.push(it)
       continue
     }
+    // A caption can wrap into a second extracted paragraph.  Attach that
+    // line to the existing caption passage before ordinary paragraph joining
+    // sees it.  Keeping the original item as a part preserves its translation,
+    // notes, citation coordinates, and re-translation action.
+    const previousItem = sorted[index - 1]
+    if (!opts.raw && previousItem && isCaptionContinuation(previousItem, it, opts.floatingCaptionOrds)) {
+      const previousBlock = blocks[blocks.length - 1]
+      if (previousBlock?.type === 'passage' && previousBlock.parts[0]?.ord === previousItem.ord && previousBlock.parts[0].kind === 'caption') {
+        previousBlock.parts.push(it)
+        hiddenFloatingSinceParagraph = true
+        continue
+      }
+    }
     if (it.kind === 'figure_text' && !opts.showNoise) {
       hidden += 1
       hiddenFloatingSinceParagraph = true
@@ -219,7 +255,7 @@ export function buildDoc(items: TextItem[], outline: OutlineItem[], opts: { show
     if (it.kind === 'paragraph') {
       for (let k = blocks.length - 1; k >= 0; k--) {
         const b = blocks[k]
-        if (b.type === 'passage' && (b.parts[b.parts.length - 1].kind === 'caption' || b.parts[b.parts.length - 1].kind === 'figure_text' || b.parts[b.parts.length - 1].kind === 'aside' || b.parts[b.parts.length - 1].kind === 'footnote')) {
+        if (b.type === 'passage' && (b.parts[0].kind === 'caption' || b.parts[0].kind === 'figure_text' || b.parts[0].kind === 'aside' || b.parts[0].kind === 'footnote' || b.parts[b.parts.length - 1].kind === 'caption' || b.parts[b.parts.length - 1].kind === 'figure_text' || b.parts[b.parts.length - 1].kind === 'aside' || b.parts[b.parts.length - 1].kind === 'footnote')) {
           crossedFloating = true
           continue
         }
@@ -317,7 +353,29 @@ function findFormulaText(text: string, src: string, from: number): [number, numb
   const re = new RegExp([...src].map((ch) => /\s/.test(ch) ? '\\s*' : escapeRe(ch)).join('\\s*'), 'g')
   re.lastIndex = from
   const m = re.exec(text)
-  return m ? [m.index, m.index + m[0].length] : null
+  if (m) return [m.index, m.index + m[0].length]
+
+  // PDF extraction sometimes drops the subscript separator before a Greek
+  // letter: the stored run is ``pθ(x)`` while the displayed text is
+  // ``p_θ(x)``.  Match that one structural variant so the verified complete
+  // formula wins over a separately detected ``θ`` fragment.
+  const greek = 'αβγδεζηθικλμνξπρστυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΠΡΣΤΥΦΧΨΩ'
+  if (!([...src].some((ch) => greek.includes(ch)))) return null
+  const pieces: string[] = []
+  let previous = ''
+  for (const ch of src) {
+    if (/\s/.test(ch)) {
+      pieces.push('\\s*')
+      continue
+    }
+    if (greek.includes(ch) && previous && /[A-Za-z0-9]/.test(previous)) pieces.push('_?\\s*')
+    pieces.push(escapeRe(ch))
+    previous = ch
+  }
+  const relaxed = new RegExp(pieces.join(''), 'gu')
+  relaxed.lastIndex = from
+  const relaxedHit = relaxed.exec(text)
+  return relaxedHit ? [relaxedHit.index, relaxedHit.index + relaxedHit[0].length] : null
 }
 
 /** 把查询拆成词（忽略过短的词），用于在文字里高亮。 */
@@ -416,13 +474,16 @@ export interface TaggedFormat {
 // 显示层统一兼容，避免已有正确译文因为内部标记变体直接露给读者。
 const FORMAT_TAG = /(?:⟪|《|<|⟦)(\/?)PD([BI])(\d+)(?:⟫|》|>|⟧)/g
 const LINE_TAG = /(?:⟪|《|<|⟦)PDNL(?:⟫|》|>|⟧)/g
+// 旧缓存偶尔只保留了样式标签的结束端（例如 ``⟫/PDB1⟫``）。
+// 这种残片不是正文，必须在解析样式范围前安全丢弃。
+const ORPHAN_FORMAT_TAG = /(?:⟫|》|>|⟧)\s*\/?PD[BI]\d+(?:⟫|》|>|⟧)/g
 export function stripTaggedFormat(text: string): TaggedFormat {
   const bold: Array<[number, number]> = []
   const italic: Array<[number, number]> = []
   const stack: Array<{ name: string; kind: 'B' | 'I'; start: number }> = []
   // PDNL 是翻译保护链路使用的硬换行标记，不是正文字符。
   // 先还原成真正换行，再解析样式边界；否则旧缓存会把它显示成一串尖括号。
-  const normalized = String(text || '').replace(LINE_TAG, '\n')
+  const normalized = String(text || '').replace(ORPHAN_FORMAT_TAG, '').replace(LINE_TAG, '\n')
   let plain = ''
   let cursor = 0
   for (const m of normalized.matchAll(FORMAT_TAG)) {
@@ -508,7 +569,7 @@ export function mathRanges(text: string, runs: Array<{ src: string; tex: string 
     if (/^[A-Za-z]{2,}$/.test(src) && shortWords.has(src.toLowerCase())) continue
     let from = 0
     for (;;) {
-      const hit = findFormulaText(text, src, from)
+      const hit = findFormulaText(text, src, from) ?? formulaInsensitiveSpan(text, src, from)
       if (!hit) break
       const [i, end] = hit
       const before = i > 0 ? text[i - 1] : ''
@@ -538,6 +599,25 @@ export function mathRanges(text: string, runs: Array<{ src: string; tex: string 
   return out
 }
 
+/** Map the backend's canonical inline nodes without re-running recognition. */
+export function canonicalMathRanges(
+  text: string,
+  nodes: Array<{ kind: 'text' | 'math'; text: string; tex?: string; status: 'plain' | 'verified' }> | undefined,
+): Array<[number, number, string]> {
+  if (!nodes?.length) return []
+  const out: Array<[number, number, string]> = []
+  let from = 0
+  for (const node of nodes) {
+    if (node.kind !== 'math' || node.status !== 'verified' || !node.tex || !node.text) continue
+    const at = text.indexOf(node.text, from)
+    if (at < 0) continue
+    const end = at + node.text.length
+    if (!out.some(([a, b]) => at < b && end > a)) out.push([at, end, node.tex])
+    from = end
+  }
+  return out
+}
+
 /**
  * 翻译后的文字不一定保留原文公式周围的空格：例如 PDF 文字层是
  * ``Y = {y(0)r , . . . , y(rM)}``，翻译模型常会输出
@@ -561,6 +641,65 @@ function compactWithPositions(value: string): { compact: string; positions: Arra
 
 function compactMathKey(value: string): string {
   return compactWithPositions(normalizeInlineText(value)).compact
+}
+
+/**
+ * PDF 文字层和翻译模型会用不同方式写同一条行内公式：例如
+ * ``s_i``/``si``、``s_{i-1}``/``si−1``，或把 ``\\frac{a}{b}`` 改写成
+ * ``(a)/(b)``。只为已经由解析器确认的公式做这种结构化匹配，
+ * 不从普通中文/英文内容猜公式。
+ */
+function formulaMatchKey(value: string): string {
+  let t = normalizeInlineText(value).replace(/−/g, '-')
+  for (let i = 0; i < 4; i++) {
+    const next = t
+      .replace(/\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, '($1)/($2)')
+      .replace(/\\(?:mathrm|text|operatorname)\s*\{([^{}]*)\}/g, '$1')
+    if (next === t) break
+    t = next
+  }
+  return t
+    .replace(/\\(?:left|right|cdot|times|,|;|!)/g, '')
+    .replace(/\\frac/g, '')
+    .replace(/\\/g, '')
+    // Parentheses and slash only express grouping in this fallback key; the
+    // full confirmed formula still supplies the actual TeX used to render it.
+    .replace(/[\s_{}\/(\)]/g, '')
+}
+
+/** 和 whitespaceInsensitiveSpan 一样返回原文坐标，但同时忽略公式排版符号。 */
+function formulaInsensitiveSpan(text: string, source: string, from: number): [number, number] | null {
+  const needle = formulaMatchKey(source)
+  if (!needle) return null
+  // A two-character key such as ``a_t`` -> ``at`` is too ambiguous: it could
+  // be the ordinary word "at" in translated prose. Exact/whitespace matching
+  // still handles the genuine occurrence.
+  if (needle.length <= 2 && /[_{}]/.test(source)) return null
+  const raw = normalizeInlineText(text)
+  const chars: string[] = []
+  const positions: Array<[number, number]> = []
+  let offset = 0
+  for (const ch of raw) {
+    const start = offset
+    offset += ch.length
+    if (/\s|[_{}\/()]/u.test(ch)) continue
+    chars.push(ch === '−' ? '-' : ch)
+    positions.push([start, offset])
+  }
+  const compact = chars.join('')
+  let at = compact.indexOf(needle)
+  while (at >= 0) {
+    const endAt = at + needle.length
+    const start = positions[at]?.[0]
+    let end = positions[endAt - 1]?.[1]
+    // Delimiters are omitted from the compact comparison key, but must stay
+    // inside the rendered span so the displayed formula is not visibly cut
+    // at ``N(si`` or a closing brace/parenthesis.
+    while (end !== undefined && /[)\]}]/u.test(raw[end] ?? '')) end += 1
+    if (start !== undefined && end !== undefined && start >= from) return [start, end]
+    at = compact.indexOf(needle, at + 1)
+  }
+  return null
 }
 
 function whitespaceInsensitiveSpan(text: string, source: string, from: number): [number, number] | null {
@@ -593,7 +732,7 @@ export function translatedMathRanges(
     if (!src || !tex || !isSafeInlineTex(tex)) continue
     const sourceAt = sourceText.indexOf(src, 0)
     if (sourceAt < 0) continue
-    const span = whitespaceInsensitiveSpan(targetText, src, from)
+    const span = whitespaceInsensitiveSpan(targetText, src, from) ?? formulaInsensitiveSpan(targetText, src, from)
     if (!span) continue
     const [a, b] = span
     if (out.some(([x, y]) => a < y && b > x)) {

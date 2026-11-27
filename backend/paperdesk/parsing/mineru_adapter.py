@@ -791,6 +791,8 @@ def build(mid: dict, pages: list[tuple[float, float]], meta_raw: dict | None = N
         passages, figures, lambda o, k: getattr(o, k), lambda o, v: setattr(o, "kind", v)
     )
     reflow.reflow(passages, figures, equations)
+    if reflow._repair_caption_and_front_fragments(passages, figures):
+        reflow.reflow(passages, figures, equations)
 
     # 元数据
     abstract = _find_abstract(passages, sections)

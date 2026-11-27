@@ -56,7 +56,9 @@ def load_references(app: AppContext, paper_id: str) -> dict:
     """{style, count, items}：解析结果缓存在表里，参考文献段落变了（重新解析/OCR）会自动重建。"""
     _ensure_paper(app, paper_id)
     ps, widths = _reference_passages(app, paper_id)
-    sig = hashlib.sha256("\x1f".join(f"{p['ord']}:{p['text']}" for p in ps).encode()).hexdigest()[:24]
+    sig = hashlib.sha256(
+        (f"refs-v{_REFERENCE_PARSE_VERSION}\x1f" + "\x1f".join(f"{p['ord']}:{p['text']}" for p in ps)).encode()
+    ).hexdigest()[:24]
     with app.db.session() as conn:
         meta = conn.execute("SELECT style, sig FROM reference_meta WHERE paper_id = ?", (paper_id,)).fetchone()
         if meta and meta["sig"] == sig:
@@ -88,6 +90,10 @@ def _all_passages(app: AppContext, paper_id: str) -> list[dict]:
     return [{"ord": r["ord"], "page": r["page"], "kind": r["kind"], "text": r["text"], "math": loads(r["math_json"], []) if r["math_json"] else [], "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]]} for r in rows]
 
 
+# 参考文献分条规则改变时必须让旧的 paper_references 缓存重建；否则
+# 运行中的旧缓存会继续把跨页作者表当成一条文献，界面看起来就像
+# “组合引用只有部分候选”。
+_REFERENCE_PARSE_VERSION = 2
 _LINK_CACHE: dict[tuple[str, str], list[dict]] = {}  # 读 PDF 的链接要几百毫秒：同一篇、同一份参考文献解析结果只算一次
 
 

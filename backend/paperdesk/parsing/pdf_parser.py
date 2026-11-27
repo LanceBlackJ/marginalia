@@ -204,7 +204,7 @@ is_caption = layout.is_caption
 #       被误拆；图表同基线文字先按视觉栏拆开，避免图例/刻度污染正文，且
 #       正式图注及其续行保留为图注块。
 # 162 = 图注结束后不再吞入同栏正文；首页跨栏作者行不再被图表标签拆成图内文字
-PARSER_VERSION = 162
+PARSER_VERSION = 169
 COVER_RE = re.compile(r"引用本文\s*[:：]|您可能感兴趣的其他文章|在线阅读\s*View online")
 
 
@@ -1067,6 +1067,12 @@ def parse_pdf(path: Path, ocr_pages: dict[int, list[layout.Span]] | None = None,
             parsed = _parse_document(doc, ocr_pages, layout_hints, model_boxes)
             _resolve_soft_hyphens(parsed)
             _split_mixed_front_passages(parsed)
+            # _split_mixed_front_passages runs after the main layout/reflow
+            # pass, so repair the newly-created metadata pieces once more
+            # before cross-page continuation handling and serialization.
+            if reflow._repair_caption_and_front_fragments(parsed.passages, parsed.figures):
+                reflow.reflow(parsed.passages, parsed.figures, parsed.equations)
+            _repair_author_front_passages(parsed.passages)
             _repair_interposed_passages(parsed)
             return parsed
         finally:
@@ -1105,12 +1111,29 @@ def _repair_punctuation_spacing(text: str) -> str:
     """修复文字层把句末标点和下一句首词粘在一起的常见抽取误差。"""
     text = _PUNCT_GLUE_RE.sub(r"\1 \2", text)
     text = _CLOSE_GLUE_RE.sub(r"\1 \2", text)
+    # PDF text extraction can split a URL immediately after a slash (for
+    # example ``https://host/path/ LanguageAgentTreeSearch``). The space is
+    # not part of the URL and otherwise breaks the link in the reader.
+    text = re.sub(r"(https?://\S*/)[ \t\r\n]+(?=[A-Za-z0-9])", r"\1", text)
     # MuPDF occasionally places a standalone space before punctuation when a
     # line ends with a math glyph (``problem .`` / ``x) ,``).  It is not a
     # meaningful word boundary and becomes especially visible after Chinese
     # translation, so normalize it for all prose-like stored blocks.
     text = re.sub(r"\s+([,.;:!?])", r"\1", text)
-    return re.sub(r"\s+([\)\]】）])", r"\1", text)
+    text = re.sub(r"\s+([\)\]】）])", r"\1", text)
+    # Ordinal suffixes are frequently split by the PDF text layer (``41 st``)
+    # although they are one visible token in the paper. Keep this in the
+    # common prose repair so front matter, captions, translations and metadata
+    # all receive the same correction.
+    return re.sub(r"(?<=\d)\s+(?=(?:st|nd|rd|th)\b)", "", text, flags=re.I)
+
+
+def _repair_front_spacing(text: str) -> str:
+    """Separate affiliation superscripts from extracted words."""
+    text = re.sub(r"(?<=[.!?;:,])(?=\d{1,2}[A-Z])", " ", text)
+    text = re.sub(r"(?<=\d)(?=[A-Z][a-z])", " ", text)
+    text = re.sub(r"(?<=[A-Za-z])(?=\d{1,2}(?:\s|$))", " ", text)
+    return text
 
 
 def _repair_split_word_spaces(text: str, vocabulary: Counter[str, int] | None = None) -> str:
@@ -1211,6 +1234,8 @@ def _resolve_soft_hyphens(doc: ParsedDoc) -> None:
     for p in doc.passages:
         if p.kind in {"paragraph", "caption", "footnote", "front"}:
             p.text = _repair_punctuation_spacing(p.text)
+            if p.kind == "front":
+                p.text = _repair_front_spacing(p.text)
     if doc.metadata.abstract:
         doc.metadata.abstract = _repair_punctuation_spacing(doc.metadata.abstract)
     prose_kinds = {"paragraph", "caption", "footnote", "front"}
@@ -1482,19 +1507,36 @@ def _repair_interposed_passages(doc: ParsedDoc) -> None:
         # 续句已经进入 Introduction。这里允许 front 章节作为唯一的
         # 中间边界，避免正文从 ``and Jennings`` 这样的半句话开始。
         front_boundary = same_page_front and (same_section or prev.section_ord == 0)
-        starts_like_continuation = bool(_PROSE_CONTINUATION_START_RE.match(nxt.text.strip()))
+        next_text = nxt.text.strip()
+        starts_like_continuation = bool(_PROSE_CONTINUATION_START_RE.match(next_text))
+        prev_is_open = not _PROSE_END_RE.search(prev.text.rstrip()) or bool(
+            _VISUAL_REFERENCE_TAIL_RE.search(prev.text.rstrip())
+        )
+        # 跨页时，正文续段并不一定以小写开头：例如上一页末尾是
+        # ``...performance in``，下一页可能从 ``Tab. 8 (Row 4)`` 接上。
+        # 只要同属一个章节、上一段明显未结束，且下一块不是标题/列表/题注，
+        # 就按视觉阅读顺序合并。这样不会把真正的新段落吞掉，也覆盖英文
+        # 大写续句、缩写和表格说明从页首接续的情况。
+        uppercase_cross_page_continuation = bool(
+            cross_page
+            and (same_section or prev.section_ord is None or nxt.section_ord is None)
+            and prev_is_open
+            and re.match(r"^[A-Z]", next_text)
+            and not re.match(
+                r"^(?:\d+(?:\.\d+)*\s+|[A-Z](?:\.|\))\s+|(?:Figure|Fig\.|Table|Algorithm|Appendix|Acknowledg(?:e)?ments?|References?)\b)",
+                next_text,
+                re.I,
+            )
+        )
         numbered_visual_continuation = bool(
             _NUMBERED_VISUAL_CONTINUATION_RE.match(nxt.text.strip())
             and _VISUAL_REFERENCE_TAIL_RE.search(prev.text.rstrip())
-        )
-        prev_is_open = not _PROSE_END_RE.search(prev.text.rstrip()) or bool(
-            _VISUAL_REFERENCE_TAIL_RE.search(prev.text.rstrip())
         )
         if (
             nxt.kind == "paragraph"
             and (same_section or front_boundary)
             and (cross_page or front_boundary)
-            and (starts_like_continuation or numbered_visual_continuation)
+            and (starts_like_continuation or numbered_visual_continuation or uppercase_cross_page_continuation)
             and prev_is_open
             and len(nxt.text.strip()) >= 12
         ):
@@ -1553,7 +1595,16 @@ def _split_mixed_front_passages(doc: ParsedDoc) -> None:
                 left = passage.text[:marker.start()].rstrip()
                 right = passage.text[marker.start():].lstrip()
                 if len(left) >= 60 and _looks_like_affiliation(right):
-                    first = replace(passage, kind="paragraph", text=left)
+                    # The left side can be a genuine author list or a
+                    # publication metadata note, not only body prose.  Keep
+                    # those in the front-matter stream; only a sentence-like
+                    # left side should become a body paragraph.
+                    left_kind = (
+                        "front"
+                        if (_looks_like_names(left) or _looks_like_author_header(left) or FRONT_NOTE_RE.search(left))
+                        else "paragraph"
+                    )
+                    first = replace(passage, kind=left_kind, text=left)
                     second = replace(passage, kind="front", text=right)
                     old_to_first[passage.ord] = len(expanded)
                     expanded.extend((first, second))
@@ -4089,7 +4140,15 @@ def _assemble(doc, pages: list[_Page], blocks: list[Block], body: float, meta_ra
             if mixed:
                 left, right = text[:mixed.start()].rstrip(), text[mixed.start():].lstrip()
                 if len(left) >= 60 and _looks_like_affiliation(right):
-                    passage_parts = [("paragraph", left), ("front", right)]
+                    # A common two-column/header text-layer failure puts the
+                    # author line and the numbered affiliations in one block
+                    # (e.g. ``...Mehrdad Farajtabar1 1Apple 2Washington...``).
+                    # The left half is still front matter when it is a name
+                    # list.  Treating it as a paragraph leaks authors into
+                    # the article body and makes the institution look like
+                    # the author line in the reader.
+                    left_kind = "front" if (_looks_like_names(left) or _looks_like_author_header(left)) else "paragraph"
+                    passage_parts = [(left_kind, left), ("front", right)]
         first = len(passages)
         for part_kind, chunk in passage_parts:
             passages.append(ParsedPassage(len(passages), b.page, part_kind, chunk, bbox, section,
@@ -4433,6 +4492,11 @@ def _assemble(doc, pages: list[_Page], blocks: list[Block], body: float, meta_ra
     # 的正文续段才会相邻。再跑一遍纯阅读流收敛，覆盖“图表已经在正确位置、
     # 但正文仍被切开”的情况，同时由 reflow 同步公式/图表引用序号。
     reflow.reflow(passages, figures, equations)
+    # Keep the final parser result consistent even when an earlier reflow pass
+    # has already changed the object stream: publication metadata and abstract
+    # continuations are classified once more immediately before serialization.
+    if reflow._repair_caption_and_front_fragments(passages, figures):
+        reflow.reflow(passages, figures, equations)
 
     # 自动补出的“正文”章节里一个段落也没有（摘要之后第一块被丢掉/归进了别处）：目录里多一行点不到内容的条目，去掉并重排序号
     used = {p.section_ord for p in passages if p.section_ord is not None}
@@ -4525,6 +4589,37 @@ def _looks_like_names(text: str) -> bool:
         return False
     cap = sum(1 for w in words if w[:1].isupper() or w[:1] in "∗†‡*&")
     return cap / len(words) > 0.8 and not re.search(r"[a-z]{3,} [a-z]{3,} [a-z]{3,}", clean)
+
+
+def _repair_author_front_passages(passages: list[ParsedPassage]) -> None:
+    """Keep author-line continuations in the header, even in magazine layouts.
+
+    Nature/IEEE layouts can interleave a left metadata column (Received /
+    Accepted / Published) with a right author column.  The final one or two
+    author lines then look like ordinary short paragraphs to the block
+    classifier.  Use the first long page-one paragraph as the abstract/body
+    boundary and promote only short, name-like lines before it.
+    """
+    page_one = [p for p in passages if p.page == 1]
+    if not page_one:
+        return
+    body_start = next(
+        (p.bbox[1] for p in page_one if p.kind == "paragraph" and len((p.text or '').strip()) >= 220),
+        None,
+    )
+    if body_start is None:
+        return
+    author_tail = re.compile(
+        r"(?i)^\s*(?:&\s*)?[A-Z][A-Za-z.'-]*(?:\s+[A-Z][A-Za-z.'-]*){1,4}\s*\d{0,2}\s*$"
+    )
+    for p in page_one:
+        text = (p.text or '').strip()
+        if p.kind != "paragraph" or p.bbox[1] >= body_start or not text or len(text) > 260:
+            continue
+        if _looks_like_names(text) or author_tail.fullmatch(text):
+            p.kind = "front"
+        elif re.fullmatch(r"(?i)(?:article|https?://\S+)", text):
+            p.kind = "front"
 
 
 def _find_abstract(passages: list[ParsedPassage], sections: list[ParsedSection]) -> str | None:

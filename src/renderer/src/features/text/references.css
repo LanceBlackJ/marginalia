@@ -9,6 +9,11 @@
   color: inherit;
   cursor: pointer;
   border-radius: 0;
+  /* 组合作者-年份引用可以在空格处跨行；不能因 button 的默认
+     nowrap/居中行为把前后正文撑出异常空白。 */
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
 }
 .pd-ref--sup {
   font-size: 0.72em;

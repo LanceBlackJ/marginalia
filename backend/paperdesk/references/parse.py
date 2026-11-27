@@ -405,7 +405,14 @@ def split_entries(passages: list[dict], page_widths: dict[int, float] | None = N
             body = text[m.end():] if m else text
             cur = RefEntry(index=idx, ord=p["ord"], page=p["page"], ords=[p["ord"]], raw=body.strip(), merged=wide)
             entries.append(cur)
-        elif cur is not None and (same_visual_block or continuation_hint or not _COMPLETE.search(cur.raw)) and (len(text) < 400 or same_visual_block):
+        elif cur is not None and (same_visual_block or continuation_hint or not _COMPLETE.search(cur.raw)) and (
+            len(text) < 400
+            or same_visual_block
+            # 全名作者表（ACL/NeurIPS 常见格式）的续行可能是整页的
+            # 长作者列表。旧的 400 字符保护会直接丢掉这类续行，导致
+            # 下一条参考文献被拼进上一条，进而让正文作者-年份引用少候选。
+            or (acl and not _ACL_YEAR_LINE.match(text) and not _FULL_NAME_AUTHOR_START.match(text))
+        ):
             cur.raw = f"{cur.raw} {text}".strip()
             cur.ords.append(p["ord"])
             cur.merged = cur.merged or wide
@@ -426,6 +433,23 @@ def split_entries(passages: list[dict], page_widths: dict[int, float] | None = N
             e.authors = []
             e.title = ""
             e.venue = ""
+    # 版面/文字层偶尔会把同一条全名参考文献输出两次（常见于跨栏
+    # 复制或同一文本框重复）。完全相同的题录不是两篇候选；保留第一
+    # 条可定位的记录，避免同一作者-年份被判定为“无法消歧”。
+    deduped: list[RefEntry] = []
+    seen_entries: set[tuple[object, ...]] = set()
+    for e in uniq:
+        key = (
+            e.year,
+            tuple(a.casefold() for a in e.authors),
+            re.sub(r"\s+", " ", e.title).strip().casefold(),
+            re.sub(r"\s+", " ", e.raw).strip().casefold(),
+        )
+        if key in seen_entries:
+            continue
+        seen_entries.add(key)
+        deduped.append(e)
+    uniq = deduped
     if acl:
         # 全名格式的每一条都有“. 年份.”：没有年份的是附录等混进来的正文段落，不是参考文献；去掉后重新编号，保持连续
         uniq = [e for e in uniq if e.year]
@@ -581,7 +605,10 @@ def parse_fields(e: RefEntry, style: str) -> None:
         if fm and 1900 <= int(fm.group(1)) <= date.today().year + 1:
             e.year = int(fm.group(1))  # APA：年份紧跟在作者后面；条目里后面出现的括号年份（会议年份等）不算
 
-    if style == "author-year" and (_parse_full_name_reference(e) or _parse_acl(e)):
+    # ACL/NeurIPS 的“全名作者. 年份. 标题”格式优先走规范化分支，
+    # 否则通用全名解析会把“Roland Vollgraf. 2018”误吞进作者名，
+    # 参考文献虽然看似存在，作者-年份匹配却会失真。
+    if style == "author-year" and (_parse_acl(e) or _parse_full_name_reference(e)):
         return
     authors, pos = _parse_authors(raw)
     if not authors:

@@ -16,6 +16,7 @@ from ..ai import settings as ai_settings
 from ..context import AppContext
 from ..parsing import datablocks
 from ..util import ApiError, loads
+from ..vision import formula as formula_vision
 
 STEP_ORDER = ("analysis", "quality", "formulas", "tables", "index", "glossary")
 STEP_NAME = {"analysis": "整体分析", "quality": "LLM质量复核", "formulas": "公式", "tables": "表格", "index": "语义索引", "glossary": "术语表"}
@@ -43,7 +44,7 @@ def facts_for(app: AppContext, ids: list[str]) -> dict[str, dict]:
         # 已被过滤掉的 11 个项目重新算回总数，继续显示错误的 52/63。
         eq_rows = conn.execute(
             f"SELECT e.paper_id, e.id, e.page, e.text, e.x0, e.y0, e.x1, e.y1, "
-            f"l.status AS latex_status, l.latex FROM equations e "
+            f"l.status AS latex_status, l.latex, l.model AS latex_model FROM equations e "
             f"LEFT JOIN equation_latex l ON l.equation_id = e.id "
             f"WHERE e.paper_id IN ({ph})", ids
         ).fetchall()
@@ -61,9 +62,10 @@ def facts_for(app: AppContext, ids: list[str]) -> dict[str, dict]:
                 continue
             f = facts[r["paper_id"]]
             f["eq_total"] += 1
-            if r["latex_status"] == "ok" and r["latex"]:
+            visually_checked = str(r["latex_model"] or "").endswith(formula_vision.FORMULA_MODEL_TAG)
+            if visually_checked and r["latex_status"] == "ok" and r["latex"]:
                 f["eq_ok"] += 1
-            elif r["latex_status"] == "review" and r["latex"]:
+            elif visually_checked and r["latex_status"] == "review" and r["latex"]:
                 f["eq_review"] += 1
             elif r["latex_status"] == "failed":
                 f["eq_bad"] += 1

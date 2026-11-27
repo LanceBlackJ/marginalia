@@ -374,7 +374,7 @@ async def _review_equations(app: AppContext, ctx: JobContext, provider, model: s
                     "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(equation_id) DO UPDATE SET latex=excluded.latex, "
                     "confidence=excluded.confidence,status=excluded.status,warnings_json=excluded.warnings_json, "
                     "error=excluded.error,model=excluded.model,created_at=excluded.created_at",
-                    (eq["id"], paper_id, corrected, "high", "ok", "[]", None, model, utcnow()),
+                    (eq["id"], paper_id, corrected, "high", "ok", "[]", None, model + formula.FORMULA_MODEL_TAG, utcnow()),
                 )
             result["corrected"] += 1
         status = "review" if issues or str(data.get("status")) == "review" else ("corrected" if changed else "ok")

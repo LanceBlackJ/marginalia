@@ -19,13 +19,13 @@ import { useSearchStore } from '@/features/reader/searchStore'
 import { visionApi } from '@/lib/api.vision'
 import type { Note } from '@/lib/types'
 import { textApi, type FigureRegion, type TableAnalysisItem, type TableTranslation, type TextItem } from '@/lib/api.text'
-import { isSafeInlineTex, normalizeInlineText, splitInlineMath } from './inlineMath'
+import { isSafeInlineTex, normalizeInlineText } from './inlineMath'
 import { misplacedCount, misplacedSet, numericColumns, tableToMarkdown, tableToTsv, unverifiedCount, unverifiedSet } from './tableModel'
 import { useTextStore, type EquationInfo } from './textStore'
 import { usePrefs } from '@/stores/prefsStore'
 import { muteSync, syncMuted } from '@/features/reader/splitSync'
 import { buildRegions, regionForOrd } from '@/features/reader/regions'
-import { applyBold, applyItalic, applyMath, applyTerms, termRegExp, blockText, boldRanges, mathRanges, translatedMathRanges, buildDoc, findPassageByBBox, pageAtLine, secKey, segmentsFor, stripTaggedFormat, type AnnMark, type Block, type Seg, type TextView } from './textModel'
+import { applyBold, applyItalic, applyMath, applyTerms, termRegExp, blockText, boldRanges, canonicalMathRanges, mathRanges, translatedMathRanges, buildDoc, findPassageByBBox, pageAtLine, secKey, segmentsFor, stripTaggedFormat, type AnnMark, type Block, type Seg, type TextView } from './textModel'
 import { buildVocab, cleanDisplay, parseCaption, parseCaptionZh, splitBulletText, splitCitations, splitTag, stripBroken, tidyTranslation, type Vocab } from './textClean'
 import { FrontBlock } from './FrontBlock'
 import { activeSectionOnScroll } from '@/features/reader/outlinePos'
@@ -80,18 +80,16 @@ function useNearViewport(ref: React.RefObject<HTMLElement | null>): boolean {
   return near
 }
 
-/** 行内数学：只有高置信度的写法（希腊字母、带下划线的下标变量、O(…) 复杂度）渲染成 KaTeX；其余原样。 */
-function withMath(text: string): ReactElement[] | string {
-  const parts = splitInlineMath(text)
-  if (parts.length === 1 && 'text' in parts[0]) return text
-  return parts.map((m, i) => ('tex' in m ? <ClickTex key={i} tex={m.tex} /> : <span key={i}>{m.text}</span>))
+/**
+ * 这里只做链接识别。公式必须来自后端 canonical content/math 节点，不能
+ * 在题注或无词表分支里再次用启发式正则猜测，否则同一段会出现两套结果。
+ */
+function withLinksAndMath(text: string): ReactElement {
+  return <Linkified text={text} />
 }
 
-/** 没有词汇表时也要保留链接识别，同时把翻译里裸露的 LaTeX 交给 KaTeX。 */
-function withLinksAndMath(text: string): ReactElement | ReactElement[] {
-  const parts = splitInlineMath(text)
-  if (parts.length === 1 && 'text' in parts[0]) return <Linkified text={text} />
-  return parts.map((m, i) => ('tex' in m ? <ClickTex key={i} tex={m.tex} /> : <Linkified key={i} text={m.text} />))
+function withMath(text: string): ReactElement {
+  return <Linkified text={text} />
 }
 
 /** 行内公式：点一下在页面中间放大显示（正在选中文字时不触发）。 */
@@ -135,7 +133,7 @@ function targetKeys(figs: Map<number, FigureRegion>, tables: Map<number, TableAn
 }
 
 /** 一段普通文字：里面的“Fig. 3”“Table 2”如果论文里真有这张图或表，就变成可点击的，点了打开它。 */
-function FigText({ text, render }: { text: string; render: (t: string) => ReactElement[] | string }) {
+function FigText({ text, render }: { text: string; render: (t: string) => ReactNode }) {
   const figs = useTextStore((s) => s.figuresByCaption)
   const tables = useTextStore((s) => s.tablesByCaption)
   const equations = useTextStore((s) => s.equationsByOrd)
@@ -190,7 +188,7 @@ function equationTargets(eqs: Map<number, { id: number; number: string | null }>
 }
 
 /** 一段普通文字里的“Eq. (3)”“constraint (5)”：论文里真有这个编号的公式就变成可点击的（看公式 / 跳到公式）。 */
-function EqText({ text, eqs, sections, render }: { text: string; eqs: Map<string, EqTarget>; sections: Map<string, { page: number; title: string; id: string }>; render: (t: string) => ReactElement[] | string }) {
+function EqText({ text, eqs, sections, render }: { text: string; eqs: Map<string, EqTarget>; sections: Map<string, { page: number; title: string; id: string }>; render: (t: string) => ReactNode }) {
   if (eqs.size === 0 && sections.size === 0) return <span>{render(text)}</span>
   const pieces = splitEqRefs(text, (k) => eqs.has(k))
   if (pieces.length === 1 && !('key' in pieces[0])) return <SectionText text={text} sections={sections} render={render} />
@@ -209,7 +207,7 @@ function EqText({ text, eqs, sections, render }: { text: string; eqs: Map<string
   )
 }
 
-function SectionText({ text, sections, render }: { text: string; sections: Map<string, { page: number; title: string; id: string }>; render: (t: string) => ReactElement[] | string }) {
+function SectionText({ text, sections, render }: { text: string; sections: Map<string, { page: number; title: string; id: string }>; render: (t: string) => ReactNode }) {
   const pieces = splitSectionRefs(text, (n) => sections.has(n))
   if (pieces.length === 1 && !('number' in pieces[0])) return <span>{render(text)}</span>
   return (
@@ -298,8 +296,7 @@ function plainPieces(text: string, vocab: Vocab | null, key: number, refs: ParaR
             <RefMarker key={i} refs={p.refs}>{p.text}</RefMarker>
           ) : (
             <FigText key={i} text={p.text} render={(t) => {
-              const el = withLinksAndMath(t)
-              return Array.isArray(el) ? el : [el]
+              return [withLinksAndMath(t)]
             }} />
           )
         )}
@@ -417,18 +414,9 @@ function renderSegs(segs: Seg[], vocab: Vocab | null, refs: ParaRefs | null = nu
 
 function renderSeg(s: Seg, i: number, vocab: Vocab | null, refs: ParaRefs | null): ReactElement {
   if (s.tex && isSafeInlineTex(s.tex)) return <ClickTex key={i} tex={s.tex} />
-  // 题注/译文有时没有旧解析阶段的 math_json，只留下裸 TeX。显示层再做
-  // 一次保守提取，保证 \left…\right、\mathrm{} 等完整分组不会原样露出。
-  if (!s.tex) {
-    const raw = splitInlineMath(s.text)
-    if (raw.some((p) => 'tex' in p)) {
-      return (
-        <span key={i}>
-          {raw.map((p, j) => ('tex' in p ? <ClickTex key={j} tex={p.tex} /> : <span key={j}>{p.text}</span>))}
-        </span>
-      )
-    }
-  }
+  // Do not run a second, heuristic formula recognizer here. The backend's
+  // canonical content is the authority; speculative splitting at render time
+  // was the source of raw/partial TeX and source/translation mismatches.
   if (s.term) {
     const term = s.term
     const g = useGlossaryStore.getState().terms.find((t) => t.term === term)
@@ -504,7 +492,8 @@ function FormulaBlock({ item, eq, paperId, running, runError }: FormulaProps) {
   const hasTex = !!eq?.latex && (eq.status === 'ok' || eq.status === 'review')
   const { tex, tag } = splitTag(eq?.latex ?? '')
   const shownNumber = eq?.number ?? tag
-  const usableTex = hasTex && eq?.status === 'ok' && eq?.confidence === 'high' && (eq.warnings.length ?? 0) === 0 && tex.trim().length > 2 && !/^\\tag\s*\{[^}]*\}$/.test(tex.trim())
+  const visuallyChecked = eq?.model?.endsWith('|formula-v2') === true
+  const usableTex = hasTex && visuallyChecked && eq?.status === 'ok' && eq?.confidence === 'high' && (eq.warnings.length ?? 0) === 0 && tex.trim().length > 2 && !/^\\tag\s*\{[^}]*\}$/.test(tex.trim())
   const suspicious = hasTex && (!usableTex || eq?.status === 'review')
   const failed = !!eq && !hasTex && eq.status === 'failed'
   const showTex = !!usableTex && !showImg
@@ -924,7 +913,16 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
   const capTarget: FigTarget | null = cap?.label && capKey ? { kind: fig?.kind === 'figure' ? 'fig' : 'table', key: capKey } : null
   const bold = useMemo(() => boldRanges(text, parts.flatMap((p) => p.bold ?? [])), [text, parts])
   const ital = useMemo(() => boldRanges(text, parts.flatMap((p) => p.italic ?? [])), [text, parts])
-  const maths = useMemo(() => mathRanges(text, parts.flatMap((p) => p.math ?? [])), [text, parts])
+  const trustedMathRuns = useMemo(
+    () => parts.length === 1 && parts[0].content
+      ? parts[0].content.filter((node) => node.kind === 'math' && node.status === 'verified' && node.tex).map((node) => ({ src: node.text, tex: node.tex! }))
+      : parts.flatMap((p) => p.math ?? []),
+    [parts]
+  )
+  const maths = useMemo(() => {
+    if (parts.length === 1 && parts[0].content) return canonicalMathRanges(text, parts[0].content)
+    return mathRanges(text, trustedMathRuns)
+  }, [text, parts, trustedMathRuns])
   const cls = [
     'pd-tp',
     isCaption ? 'pd-tp--caption' : '',
@@ -941,11 +939,19 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
   const trText = trTagged?.text
   const lineClass = text.includes('\n') ? ' pd-tp-p--lines' : ''
   const trLineClass = trText?.includes('\n') ? ' pd-tp-p--lines' : ''
+  // 中文段落不做浏览器的字间拉伸；否则组合参考文献换行时会出现
+  // 很大的空白。英文仍保持按词两端对齐。
+  const cjkClass = /[\u3400-\u9fff]/u.test(text) ? ' pd-tp-p--cjk' : ''
+  const trCjkClass = trText && /[\u3400-\u9fff]/u.test(trText) ? ' pd-tp-p--cjk' : ''
   // 译文和原文一样渲染：行内公式、原文加粗里保留下来的词、引用角标的悬浮卡片、链接和搜索命中；图注拆成“编号 + 加粗标题句”。
   const trCap = trText !== undefined && vocab && isCaption ? parseCaptionZh(trText) : null
   const trBold = trTagged ? [...trTagged.bold, ...boldRanges(trText ?? '', parts.flatMap((p) => p.bold ?? []))] : []
   const trItalic = trTagged ? [...trTagged.italic, ...boldRanges(trText ?? '', parts.flatMap((p) => p.italic ?? []))] : []
-  const trMaths = trText === undefined ? [] : translatedMathRanges(text, trText, parts.flatMap((p) => p.math ?? []))
+  const trMaths = trText === undefined ? [] : translatedMathRanges(text, trText, trustedMathRuns)
+  const renderApprovedText = (value: string, translated = false): ReactNode => {
+    const ranges = translated ? translatedMathRanges(text, value, trustedMathRuns) : mathRanges(value, trustedMathRuns)
+    return renderSegs(applyMath(segmentsFor(value, [], ''), ranges), vocab, translated ? trRefs : refs)
+  }
   const bulletPieces = useMemo(() => splitBulletText(text), [text])
   const trBulletPieces = useMemo(() => (trText === undefined ? [] : splitBulletText(trText)), [trText])
   // 旧缓存可能仍把列表项合在正文段落里。仅在没有区间标记、引用或公式
@@ -1015,38 +1021,38 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
                 ) : (
                   <span className="pd-tp-cap-label">{CAPTION_LABEL_ZH(cap.label)}</span>
                 )}
-                <p className={`pd-tp-p${lineClass}`}>
-                  {cap.title && <strong className="pd-tp-cap-title">{renderSegs([{ text: cap.title }], vocab, refs)} </strong>}
-                  {renderSegs([{ text: cap.rest }], vocab, refs)}
+                <p className={`pd-tp-p${lineClass}${cjkClass}`}>
+                  {cap.title && <strong className="pd-tp-cap-title">{renderApprovedText(cap.title)} </strong>}
+                  {renderApprovedText(cap.rest)}
                 </p>
               </div>
             ) : splitSourceBullets ? (
               <>
                 {sourceBulletSegs.map((segs, i) => (
-                  <p key={`bullet-${i}`} className="pd-tp-p">{renderSegs(segs, vocab, null)}</p>
+                  <p key={`bullet-${i}`} className={`pd-tp-p${cjkClass}`}>{renderSegs(segs, vocab, null)}</p>
                 ))}
               </>
             ) : (
-              <p className={`pd-tp-p${lineClass}`}>{renderSegs(applyTerms(applyMath(applyItalic(applyBold(segmentsFor(text, marks, query), bold), ital), maths), glossTerms ?? []), vocab, refs)}</p>
+              <p className={`pd-tp-p${lineClass}${cjkClass}`}>{renderSegs(applyTerms(applyMath(applyItalic(applyBold(segmentsFor(text, marks, query), bold), ital), maths), glossTerms ?? []), vocab, refs)}</p>
             ))}
           {showTr &&
             trText !== undefined &&
             (trCap && trCap.label ? (
               <div className="pd-tp-cap pd-tp-trans">
                 <span className="pd-tp-cap-label">{CAPTION_LABEL_ZH(trCap.label)}</span>
-                <p className={`${trClass}${trLineClass}`}>
-                  {trCap.title && <strong className="pd-tp-cap-title">{renderSegs([{ text: trCap.title }], vocab, trRefs)} </strong>}
-                  {renderSegs([{ text: trCap.rest }], vocab, trRefs)}
+                <p className={`${trClass}${trLineClass}${trCjkClass}`}>
+                  {trCap.title && <strong className="pd-tp-cap-title">{renderApprovedText(trCap.title, true)} </strong>}
+                  {renderApprovedText(trCap.rest, true)}
                 </p>
               </div>
             ) : splitTrBullets ? (
               <>
                 {trBulletSegs.map((segs, i) => (
-                  <p key={`tr-bullet-${i}`} className={trClass}>{renderSegs(segs, vocab, null)}</p>
+                  <p key={`tr-bullet-${i}`} className={`${trClass}${trCjkClass}`}>{renderSegs(segs, vocab, null)}</p>
                 ))}
               </>
             ) : (
-              <p className={`${trClass}${trLineClass}`}>{renderSegs(trSegs, vocab, trRefs)}</p>
+              <p className={`${trClass}${trLineClass}${trCjkClass}`}>{renderSegs(trSegs, vocab, trRefs)}</p>
             ))}
           {showTr && (
             <button type="button" className="pd-tp-link pd-tp-retr" disabled={retranslating} onClick={() => onRetranslate(parts.map((p) => p.ord))}>
@@ -1158,7 +1164,11 @@ export function TextReader() {
   const raw = prefs.raw
   // 已经识别成表格的那些表：它们的行文字段落不再单独显示（显示原始提取文字时保留，方便对照）
   const shown = useMemo(() => (raw || tableHidden.size === 0 ? items : items.filter((i) => !tableHidden.has(i.ord))), [items, tableHidden, raw])
-  const doc = useMemo(() => buildDoc(shown, outline, { showNoise, raw }), [shown, outline, showNoise, raw])
+  const floatingCaptionOrds = useMemo(
+    () => new Set<number>([...figuresByCaption.keys(), ...tablesByCaption.keys()]),
+    [figuresByCaption, tablesByCaption],
+  )
+  const doc = useMemo(() => buildDoc(shown, outline, { showNoise, raw, floatingCaptionOrds }), [shown, outline, showNoise, raw, floatingCaptionOrds])
   const vocab = useMemo(() => (raw ? null : buildVocab(items)), [items, raw])
 
   const notes = useNotesStore((s) => s.notes)

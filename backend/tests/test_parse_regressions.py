@@ -27,6 +27,7 @@ from paperdesk.parsing.datablocks import reclassify
 from paperdesk.parsing.datablocks import split_bullet_text
 from paperdesk.parsing.pdf_parser import _repair_interposed_passages
 from paperdesk.parsing.pdf_parser import _repair_split_word_spaces
+from paperdesk.parsing.pdf_parser import _repair_front_spacing
 from paperdesk.parsing.pdf_parser import _split_mixed_front_passages
 from paperdesk.parsing.pdf_parser import _split_visual_run_in_paragraphs
 from paperdesk.parsing.pdf_parser import _split_lines_by_visual_regions
@@ -36,6 +37,7 @@ from paperdesk.parsing.pdf_parser import _merge_visual_paragraph_continuations
 from paperdesk.parsing.pdf_parser import drop_table_caption_shadow_regions
 from paperdesk.parsing.pdf_parser import ParsedFigure
 from paperdesk.references import parse as reference_parse
+from paperdesk.parsing.metadata import extract_metadata
 
 
 def sp(text, x0, y, size=10.0, font="Times-Roman", bold=False, italic=False, w=None):
@@ -504,6 +506,22 @@ def test_footnote_continuation_without_a_repeated_number_is_kept_with_the_note()
     _repair_interposed_passages(doc)
     assert [p.kind for p in doc.passages] == ["paragraph", "footnote", "footnote"]
     assert "ends before the note continues" in doc.passages[0].text
+
+
+def test_uppercase_cross_page_continuation_is_joined_without_swallowing_headings():
+    """页末英文未完句可在下一页从大写缩写续接，但新章节不能被吞掉。"""
+    from paperdesk.parsing.pdf_parser import ParsedPassage
+
+    passages = [
+        ParsedPassage(0, 1, "paragraph", "The result is reported in", (40, 650, 300, 690), 12),
+        ParsedPassage(1, 2, "paragraph", "Tab. 8 (Row 4) for the same setting.", (40, 70, 300, 100), 12),
+        ParsedPassage(2, 3, "paragraph", "2. Related Work", (40, 70, 300, 100), 12),
+    ]
+    doc = SimpleNamespace(passages=passages, pages=[(400, 800)] * 3, equations=[], figures=[])
+    _repair_interposed_passages(doc)
+    assert len(doc.passages) == 2
+    assert doc.passages[0].text == "The result is reported in Tab. 8 (Row 4) for the same setting."
+    assert doc.passages[1].text == "2. Related Work"
 
 
 def test_line_split_word_spaces_are_repaired_without_joining_real_phrases():
@@ -1641,3 +1659,17 @@ def test_table_caption_below_table_does_not_keep_a_shadow_text_region():
     figures = [actual_table, shadow]
     drop_table_caption_shadow_regions(figures, [caption])
     assert figures == [actual_table]
+
+
+def test_front_affiliation_spacing_separates_superscript_markers_from_words():
+    assert _repair_front_spacing("1University of Illinois.2Lapis Labs.") == "1 University of Illinois. 2 Lapis Labs."
+    assert _repair_front_spacing("Andy Zhou1 2 Kai Yan1") == "Andy Zhou 1 2 Kai Yan 1"
+
+
+def test_metadata_repairs_ordinal_spacing_in_venue():
+    md = extract_metadata(
+        {}, "A title", ["Andy Zhou"],
+        "Proceedings of the 41 st International Conference on Machine Learning, Vienna, Austria. PMLR 235, 2024.",
+        None,
+    )
+    assert md.venue and "41st" in md.venue and "41 st" not in md.venue

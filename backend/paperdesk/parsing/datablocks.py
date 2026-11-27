@@ -302,6 +302,14 @@ def obvious_non_formula(text: str) -> bool:
     numeric_tokens = [t.strip("[]()（）{}") for t in s.split()]
     if len(numeric_tokens) >= 3 and all(NUM_TOKEN_RE.fullmatch(t) for t in numeric_tokens):
         return True
+    # Some PDF layout engines split the tail of a displayed equation into a
+    # tiny text block such as ``PEpos.``.  It is a label/fragment, not a
+    # standalone formula; sending it to vision produces a plausible-looking
+    # but semantically truncated result.  Keep genuine expressions (which
+    # contain an operator, subscript, command, or grouping) in the formula
+    # queue while filtering bare word fragments with terminal punctuation.
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9]{2,}[.!?]", s) and not _MATH_SIGNAL_RE.search(s):
+        return True
     return bool(_WORD_LABEL_RE.fullmatch(s) and (" " in s or "-" in s or len(s) > 3) and not _MATH_SIGNAL_RE.search(s))
 
 

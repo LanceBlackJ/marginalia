@@ -5,6 +5,7 @@ import {
   applyBold,
   blockText,
   boldRanges,
+  canonicalMathRanges,
   mathRanges,
   translatedMathRanges,
   applyMath,
@@ -155,6 +156,20 @@ describe('buildDoc', () => {
   })
 })
 
+describe('canonicalMathRanges', () => {
+  it('uses only verified backend nodes', () => {
+    expect(canonicalMathRanges('A p_{theta}(x), then \\beta.', [
+      { kind: 'text', text: 'A ', status: 'plain' },
+      { kind: 'math', text: 'p_{theta}(x)', tex: 'p_{\\theta}(x)', status: 'verified' },
+      { kind: 'text', text: ', then \\beta.', status: 'plain' },
+    ])).toEqual([[2, 14, 'p_{\\theta}(x)']])
+  })
+
+  it('does not infer a formula from ordinary text nodes', () => {
+    expect(canonicalMathRanges('a is a variable.', [{ kind: 'text', text: 'a is a variable.', status: 'plain' }])).toEqual([])
+  })
+})
+
 describe('translatedMathRanges', () => {
   it('keeps formulas when translation changes only formula whitespace', () => {
     const source = 'denoted as Y = {y(0)r , . . . , y(rM)}.'
@@ -216,6 +231,19 @@ describe('paragraphs cut by a page boundary', () => {
       item(2, 1, 'paragraph', 'Introduction', 'configuration used in the experiment.')
     ]
     expect(buildDoc(split, outline, { showNoise: false }).blocks.map(label)).toEqual(['H:Introduction', 'P:0+2'])
+  })
+
+  it('keeps a wrapped table caption together instead of inserting its second line into body text', () => {
+    const items = [
+      item(0, 1, 'paragraph', 'Introduction', 'The sentence continues to'),
+      item(1, 1, 'caption', 'Introduction', 'Table 4. Results.', [0, 100, 100, 112]),
+      item(2, 1, 'paragraph', 'Introduction', 'Prompting with LATS achieves the best performance.', [1, 114, 99, 126]),
+      item(3, 1, 'paragraph', 'Introduction', 'external observations.', [0, 160, 100, 172]),
+    ]
+    const doc = buildDoc(items, outline, { showNoise: false, floatingCaptionOrds: new Set([1]) })
+    expect(doc.blocks.map(label)).toEqual(['H:Introduction', 'P:0+3', 'P:1+2'])
+    const caption = doc.blocks[2]
+    expect(caption.type === 'passage' && blockText(caption.parts)).toBe('Table 4. Results. Prompting with LATS achieves the best performance.')
   })
 
   it('joins across multiple hidden floats without exposing their text', () => {
@@ -345,6 +373,7 @@ describe('format and math mapping', () => {
   it('maps translated style tags without relying on the English text', () => {
     expect(stripTaggedFormat('前 ⟪PDB1⟫加粗⟪/PDB1⟫ 后')).toEqual({ text: '前 加粗 后', bold: [[2, 4]], italic: [] })
     expect(stripTaggedFormat('前 《PDB1》加粗《/PDB1》 后')).toEqual({ text: '前 加粗 后', bold: [[2, 4]], italic: [] })
+    expect(stripTaggedFormat('前 ⟫/PDB1⟫ 后')).toEqual({ text: '前  后', bold: [], italic: [] })
   })
 })
 
@@ -433,6 +462,19 @@ describe('行内公式', () => {
       { src: String.raw`d\cdot s`, tex: String.raw`d\cdot s` }
     ])
     expect(r.map(([, , t]) => t)).toEqual([String.raw`\frac{d^2}{\bar{d}}`, String.raw`d\cdot s`])
+  })
+
+  it('renders translated formulas when subscripts and fractions lose PDF/TeX notation', () => {
+    const source = String.raw`... N(s_i) = N(s_{i-1})+1 and V(s_i) = \frac{V(s_{i-1})N(s_{i-1})+r}{N(s_i)}.`
+    const target = '……N(si) = N(si−1)+1，并且V(si) = (V(si−1)N(si−1)+r)/(N(si))。'
+    const runs = [
+      { src: 'N(s_i) = N(s_{i-1})+1', tex: String.raw`N(s_i) = N(s_{i-1})+1` },
+      { src: String.raw`V(s_i) = \frac{V(s_{i-1})N(s_{i-1})+r}{N(s_i)}`, tex: String.raw`V(s_i) = \frac{V(s_{i-1})N(s_{i-1})+r}{N(s_i)}` }
+    ]
+    expect(translatedMathRanges(source, target, runs).map(([a, b]) => target.slice(a, b))).toEqual([
+      'N(si) = N(si−1)+1',
+      'V(si) = (V(si−1)N(si−1)+r)/(N(si))'
+    ])
   })
 
   it('替换成公式分段，文字总长不变；被高亮切开的公式保持原样', () => {

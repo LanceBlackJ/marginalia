@@ -16,9 +16,10 @@ from conftest import AUTH, TOKEN, Api
 from fake_vision_llm import VisionFakeLLM
 from paperdesk.ai import providers
 from paperdesk.ai.retrieval import ContextPack, CtxPassage
-from paperdesk.vision import formula, groups
+from paperdesk.vision import formula, groups, inline_math_ai
 from paperdesk.vision import parse as vparse
 from paperdesk.vision import validate as V
+from paperdesk.parsing import inline_math
 
 
 # ---------------- 多模态消息构造 ----------------
@@ -74,6 +75,37 @@ def test_clean_latex_flags_structural_problems():
     _, _, warn = formula.clean_latex("```latex\nx = ? + 1\n```")
     assert any("占位符" in w for w in warn)
     assert formula.clean_latex("")[0] == "" and formula.clean_latex("x" * 5000)[0] == ""
+
+
+def test_inline_math_candidate_filter_rejects_prose_fragments_but_keeps_structure():
+    assert not inline_math_ai._is_formula_candidate("a", "a")
+    assert not inline_math_ai._is_formula_candidate("G", "G")
+    assert not inline_math_ai._is_formula_candidate("}: {", r"\}:\{")
+    assert not inline_math_ai._is_formula_candidate("<head entity, relation, tail entity>", "<head entity, relation, tail entity>")
+    assert inline_math_ai._is_formula_candidate("pθ(x) = pθ(x_i)", r"p_{\theta}(x)=p_{\theta}(x_i)")
+    assert inline_math_ai._is_formula_candidate("(B − 1)", "(B-1)")
+
+
+def test_inline_math_candidate_filter_rejects_clipped_and_display_fragments():
+    assert not inline_math_ai._is_formula_candidate("y ∼ pθ(")
+    assert not inline_math_ai._is_formula_candidate("(s)(N(s)−1)+")
+    assert not inline_math_ai._is_formula_candidate("V (s)")
+    assert not inline_math_ai._is_formula_candidate("V old(s)")
+    assert not inline_math_ai._is_formula_candidate("N(s)", "N(s)")
+    assert inline_math_ai._is_formula_candidate("pθ(x) = pθ(x_i)", r"p_{\theta}(x)=p_{\theta}(x_i)")
+
+
+def test_math_runs_recover_pdf_dropped_greek_subscript_separator():
+    text = "a pretrained language model p_θ(x) parameterized by θ"
+    runs = [{"src": "pθ(x)", "tex": r"p_{\theta}(x)"}, {"src": "θ", "tex": r"\theta"}]
+    got = inline_math.math_runs_for_text(text, runs)
+    assert [r["src"] for r in got] == ["pθ(x)", "θ"]
+
+
+def test_visual_inline_transcription_rejects_invented_glyphs():
+    from paperdesk.vision.inline_math_ai import plausible
+
+    assert plausible("y ∼ pθ(", r"y \sim p_{\theta}(\mathrm{p}")[0] is False
 
 
 # ---------------- 校验：框架图 ----------------

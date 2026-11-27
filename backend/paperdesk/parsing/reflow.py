@@ -114,7 +114,14 @@ def _visual_anchor(passages: list[Any], main: list[int], fallback: int, caption_
         and passages[idx].kind == "paragraph"
         and passages[idx].bbox[3] <= visual_top + 4.0
     ]
-    return max(candidates) if candidates else -1
+    if candidates:
+        return max(candidates)
+    # A float at the very top of a later page has no same-page paragraph
+    # above it.  ``-1`` means "before the whole document", which is only
+    # correct for a first-page front-matter float.  Preserve the page break by
+    # anchoring it after the last body/front block on the preceding page.
+    previous_page = [k for k, idx in enumerate(main) if passages[idx].page < caption.page]
+    return max(previous_page) if previous_page else -1
 
 
 def _merge_visual_continuations(passages: list[Any]) -> None:
@@ -178,6 +185,19 @@ def _merge_visual_continuations(passages: list[Any]) -> None:
         if q.kind != "paragraph" or id(q) in removed or p.page != q.page:
             continue
         if getattr(p, "section_ord", None) != getattr(q, "section_ord", None):
+            # Some conference PDFs assign the second half of one visually
+            # continuous abstract to the preceding front-matter section. In
+            # that case section_ord is not a trustworthy boundary: the two
+            # blocks have the same column, overlap vertically, and neither is
+            # a list item/heading. Merge only this strong visual pattern;
+            # ordinary section changes still remain boundaries below.
+            same_column = abs(p.bbox[0] - q.bbox[0]) <= 8.0 and abs(p.bbox[2] - q.bbox[2]) <= 8.0
+            overlap = min(p.bbox[3], q.bbox[3]) - max(p.bbox[1], q.bbox[1])
+            listish = re.match(r"^\s*(?:[•◦▪‣]|\d{1,2}[.)])\s+", q.text or "")
+            if not (same_column and overlap >= 4.0 and len((p.text or '').strip()) >= 180 and len((q.text or '').strip()) >= 180 and not listish):
+                continue
+            join(p, q)
+            removed.add(id(q))
             continue
         # 双栏换栏时，下一段的 y 坐标会回到页面顶部，不能再用垂直
         # gap 判断；句末未完 + 小写续句是更可靠的跨栏证据。
@@ -194,6 +214,153 @@ def _merge_visual_continuations(passages: list[Any]) -> None:
         removed.add(id(q))
     if removed:
         passages[:] = [p for p in passages if id(p) not in removed]
+
+
+def _repair_caption_and_front_fragments(passages: list[Any], figures: list[Any]) -> bool:
+    """Repair caption notes and front-matter fragments swallowed by layout boxes.
+
+    The PDF text layer sometimes splits a publisher metadata block at exactly
+    the same rectangle: the first half (``Received ... The authors are with``)
+    is emitted as a body paragraph and the continuation (``3LE Durham...``)
+    as front matter.  That is not a real paragraph boundary, so repair it
+    before the figure/table reflow stage.
+    """
+    changed = False
+    by_caption = {p.ord: p for p in passages if p.kind == "caption"}
+    figure_by_caption = {
+        f.caption_ord: f for f in figures
+        if getattr(f, "caption_ord", None) in by_caption
+    }
+    removed: set[int] = set()
+    for p in passages:
+        if p.kind != "paragraph" or id(p) in removed:
+            continue
+        choices: list[tuple[float, Any]] = []
+        for cap_ord, cap in by_caption.items():
+            py0, py1 = p.bbox[1], p.bbox[3]
+            cx0, cx1 = cap.bbox[0], cap.bbox[2]
+            cy0, cy1 = cap.bbox[1], cap.bbox[3]
+            if cap.page != p.page or py0 < cy1 - 1.0:
+                continue
+            gap = py0 - cy1
+            if gap > 8.0:
+                continue
+            overlap = max(0.0, min(cx1, p.bbox[2]) - max(cx0, p.bbox[0]))
+            cap_width = max(1.0, cx1 - cx0)
+            same_column = overlap / cap_width >= 0.45 or abs(p.bbox[0] - cx0) <= 10.0
+            fig = figure_by_caption.get(cap_ord)
+            if not same_column or fig is None or fig.bbox[3] > cy0 + 12.0:
+                continue
+            choices.append((gap, cap))
+        if choices:
+            cap = min(choices, key=lambda x: x[0])[1]
+            # A complete caption is a hard visual boundary.  The next block
+            # can be the first line of the body column below/alongside the
+            # figure (or the continuation of a paragraph that started in the
+            # other column), so it must not be absorbed into the caption just
+            # because the figure happens to end above it.  Only an unfinished
+            # caption may use this repair path.
+            if (
+                re.search(r"[.!?。！？][\"”’)\]]?\s*$", (cap.text or "").rstrip())
+                and (p.text or "").lstrip()[:1].islower()
+            ):
+                continue
+            cap.text = cap.text.rstrip() + " " + p.text.lstrip()
+            cap.bbox = (
+                min(cap.bbox[0], p.bbox[0]), min(cap.bbox[1], p.bbox[1]),
+                max(cap.bbox[2], p.bbox[2]), max(cap.bbox[3], p.bbox[3]),
+            )
+            removed.add(id(p))
+            changed = True
+
+    fronts = [p for p in passages if p.kind == "front" and id(p) not in removed]
+    for p in passages:
+        if p.kind != "figure_text" or id(p) in removed:
+            continue
+        if not re.match(r"\s*[,;:)]", p.text or ""):
+            continue
+        candidates = [
+            f for f in fronts
+            if f.page == p.page
+            and min(f.bbox[3], p.bbox[3]) - max(f.bbox[1], p.bbox[1]) >= -2.0
+            and abs(f.bbox[1] - p.bbox[1]) <= 12.0
+        ]
+        if not candidates:
+            continue
+        target = min(candidates, key=lambda f: abs(f.bbox[2] - p.bbox[0]))
+        target.text = target.text.rstrip() + " " + p.text.lstrip()
+        target.bbox = (
+            min(target.bbox[0], p.bbox[0]), min(target.bbox[1], p.bbox[1]),
+            max(target.bbox[2], p.bbox[2]), max(target.bbox[3], p.bbox[3]),
+        )
+        removed.add(id(p))
+        changed = True
+    if removed:
+        passages[:] = [p for p in passages if id(p) not in removed]
+
+    # Promote unmistakable publication metadata that was misclassified as a
+    # body paragraph, then join a same-box continuation.  Keep this narrow:
+    # ordinary body prose can mention an author or a date, but it does not
+    # normally begin with these publisher metadata markers.
+    front_note = re.compile(
+        r"(?i)^\s*(?:received\s+\d|accepted\s+\d|date\s+of\s+(?:publication|current version)|"
+        r"this article (?:was recommended|has supplementary)|the authors are with|corresponding author\s*:|"
+        r"digital object identifier|copyright\b|licensed under)"
+    )
+    promoted: set[int] = set()
+    body_lead = re.compile(
+        r"(?i)^\s*(?:furthermore|moreover|however|specifically|recent(?:ly)?|"
+        r"we\b|this\b|the\b|our\b|in\b|for\b|although\b|when\b|as\b|to\b)"
+    )
+    for p in passages:
+        if p.page == 1 and front_note.search(p.text or "") and p.kind in ("paragraph", "front"):
+            p.kind = "front"
+            promoted.add(id(p))
+            changed = True
+        elif (
+            p.kind == "front" and p.page == 1 and len((p.text or '').strip()) >= 90
+            and body_lead.search(p.text or '')
+            and not front_note.search(p.text or '')
+            and not re.match(r"\s*\d{1,2}[A-Z]", p.text or '')
+        ):
+            # The inverse failure also occurs: an abstract/body continuation
+            # inherits the front kind because an affiliation appears in the
+            # same PDF text box.  Long sentence-like prose must remain in the
+            # reading flow, otherwise a one-paragraph abstract is split and
+            # later displayed as author/affiliation metadata.
+            p.kind = "paragraph"
+            changed = True
+
+    def merge_front(a: Any, b: Any) -> None:
+        left, right = (a.text or "").rstrip(), (b.text or "").lstrip()
+        a.text = f"{left} {right}".strip()
+        a.bbox = (
+            min(a.bbox[0], b.bbox[0]), min(a.bbox[1], b.bbox[1]),
+            max(a.bbox[2], b.bbox[2]), max(a.bbox[3], b.bbox[3]),
+        )
+        a.bold = list(getattr(a, "bold", []) or []) + list(getattr(b, "bold", []) or [])
+        a.italic = list(getattr(a, "italic", []) or []) + list(getattr(b, "italic", []) or [])
+        a.math = list(getattr(a, "math", []) or []) + list(getattr(b, "math", []) or [])
+
+    remove_front: set[int] = set()
+    for i, p in enumerate(passages):
+        if id(p) not in promoted or p.kind != "front":
+            continue
+        for q in passages[i + 1:]:
+            if q.kind != "front" or q.page != p.page:
+                continue
+            y_overlap = min(p.bbox[3], q.bbox[3]) - max(p.bbox[1], q.bbox[1])
+            x_overlap = min(p.bbox[2], q.bbox[2]) - max(p.bbox[0], q.bbox[0])
+            same_box = max(abs(p.bbox[j] - q.bbox[j]) for j in range(4)) <= 2.0
+            continuation = bool(re.match(r"\s*\d{1,2}[A-Z]", q.text or ""))
+            if x_overlap >= -2.0 and (same_box or (y_overlap >= -2.0 and continuation)):
+                merge_front(p, q)
+                remove_front.add(id(q))
+                changed = True
+            break
+    if remove_front:
+        passages[:] = [p for p in passages if id(p) not in remove_front]
+    return changed
 
 
 def _reorder_two_column_runs(passages: list[Any], main: list[int]) -> list[int]:
@@ -332,6 +499,8 @@ def reflow(passages: list[Any], figures: list[Any], equations: list[Any]) -> boo
     n = len(passages)
     if n == 0:
         return deduplicated
+    fragments_repaired = _repair_caption_and_front_fragments(passages, figures)
+    n = len(passages)
     _merge_visual_continuations(passages)
     n = len(passages)
     by_ord = {p.ord: i for i, p in enumerate(passages)}
@@ -366,7 +535,7 @@ def reflow(passages: list[Any], figures: list[Any], equations: list[Any]) -> boo
     main_changed = reordered_main != main
     main = reordered_main
     if not groups:
-        return deduplicated or main_changed
+        return deduplicated or fragments_repaired or main_changed
     pos_in_main = {idx: k for k, idx in enumerate(main)}
 
     # 2. 每组的落点：第一次提到它的段落（找不到就是原来紧挨着的前一段）
@@ -433,6 +602,10 @@ def reflow(passages: list[Any], figures: list[Any], equations: list[Any]) -> boo
         # 这张浮动图，之后才进入 Introduction。仅在首页同时存在 front
         # 元信息、两个不同正文 section 且图被算到最前面时调整，避免影响
         # 没有摘要或真正位于正文前的整宽图。
+        if k == -1 and page == 1 and not any(passages[idx].kind == "paragraph" for idx in main):
+            front_positions = [pos for pos, idx in enumerate(main) if passages[idx].kind == "front"]
+            if front_positions:
+                k = max(front_positions)
         if k == -1 and page == 1 and any(passages[idx].kind == "front" and passages[idx].page == 1 for idx in main):
             page_paragraphs = [
                 (pos, passages[idx]) for pos, idx in enumerate(main)
@@ -558,4 +731,4 @@ def reflow(passages: list[Any], figures: list[Any], equations: list[Any]) -> boo
                 f.inner_ord = merged_ord.get(f.inner_ord, f.inner_ord)
         for e in equations:
             e.passage_ord = merged_ord.get(e.passage_ord, e.passage_ord)
-    return deduplicated or main_changed or new_order != list(range(n)) or len(passages) != old_count
+    return deduplicated or fragments_repaired or main_changed or new_order != list(range(n)) or len(passages) != old_count

@@ -15,11 +15,29 @@ from .parsing.pdf_text_repair import repair_reference_passages
 from .parsing.pdf_parser import LIGATURES
 from .parsing.layout import clean_caption_text
 from .util import ApiError, loads
+from .reading_model import canonical_passage
 
 PASSAGE_SQL = """
 SELECT p.ord, p.page, p.kind, p.text, p.x0, p.y0, p.x1, p.y1, p.source, p.bold_json, p.math_json, p.italic_json, s.title AS section_title, s.id AS section_id
 FROM passages p LEFT JOIN sections s ON s.id = p.section_id
 """
+
+
+def inline_math_review_tag() -> str:
+    """当前行内公式视觉复核版本；延迟导入避免阅读器与视觉模块循环依赖。"""
+    from .vision.inline_math_ai import INLINE_MODEL_TAG
+
+    return INLINE_MODEL_TAG
+
+
+def clean_footnote_text(text: str) -> str:
+    """Keep the footnote marker visually separate from its first word.
+
+    PDF text layers often return ``1Some`` instead of the typeset ``1 Some``.
+    The missing separator makes a footnote look like it was glued into the
+    preceding paragraph, especially in the translated reading view.
+    """
+    return re.sub(r"^(\s*\d{1,3})(?=[A-Za-z\u3400-\u9fff])", r"\1 ", str(text or ""))
 
 
 def _sec_id(row: sqlite3.Row) -> str | None:
@@ -46,6 +64,9 @@ def passage_dict(row: sqlite3.Row, *, with_text: bool = True, bar_variables: set
         d["bold"] = _bold_of(row)
         d["italic"] = _bold_of(row, "italic_json")
         d["math"] = _math_of(row, bar_variables, raw_text, canonical_math)
+        # This is the single canonical inline representation consumed by new
+        # clients.  Keep the legacy text/math fields for old renderer builds.
+        d["content"] = canonical_passage(d["text"], d["math"])["nodes"]
     return d
 
 
@@ -67,6 +88,20 @@ def _math_of(
         item = dict(r)
         if item.get("tex"):
             item["tex"] = inline_math.normalize_tex(item["tex"], bar_variables)
+            # 通用的行内公式渲染判定：只看候选本身有没有明确的数学结构
+            # （下标/上标、命令、希腊字母、运算符、函数调用形态），不依赖
+            # 视觉复核标记 ai_checked。这样所有论文——不只被视觉复核过的——
+            # 都能渲染真正的公式，而 ``p``/``s, w``/``(x)`` 这类 PDF 文字层
+            # 噪声和普通英文词会被拒掉。ai_checked 只是“已人工/视觉确认过”
+            # 的加分项：确认过的一律渲染，但是否渲染不再以它为条件。
+            reviewed = bool(item.get("ai_checked")) and item.get("ai_model") == inline_math_review_tag()
+            if inline_math.is_noise_inline_math(item["tex"], item.get("src")):
+                # PDF 文字层噪声/明显非公式（普通英文词、孤立字母、裸括号、
+                # 纯数字等）永远不渲染——历史 ai_checked 标记可能是噪声误标，
+                # 不能绕过这一步。
+                item["tex"] = None
+            elif not (reviewed or inline_math.is_renderable_inline_math(item["tex"], item.get("src"))):
+                item["tex"] = None
         if item.get("src"):
             item["src"] = inline_math.normalize_math_text(item["src"], bar_variables)
         if not item.get("tex") or inline_math.safe_tex(item.get("tex")):
@@ -97,7 +132,12 @@ def _display_texts(app: AppContext, paper_id: str, rows: list[sqlite3.Row]) -> t
     out: dict[int, str] = {}
     for r in rows:
         text = repaired.get(r["ord"], inline_math.normalize_math_text(r["text"], bar_variables))
-        out[r["ord"]] = clean_caption_text(text) if r["kind"] == "caption" else text
+        if r["kind"] == "caption":
+            out[r["ord"]] = clean_caption_text(text)
+        elif r["kind"] == "footnote":
+            out[r["ord"]] = clean_footnote_text(text)
+        else:
+            out[r["ord"]] = text
     return out, bar_variables
 
 
@@ -173,6 +213,7 @@ def page_passages(app: AppContext, paper_id: str, page: int) -> dict:
         if r["ord"] in bad_eq_ords:
             item["kind"] = "figure_text"
         item["text"] = texts[r["ord"]]
+        item["content"] = canonical_passage(item["text"], item.get("math", []))["nodes"]
         items.append(item)
     return {"page": page, "width": info["width"], "height": info["height"], "items": items}
 
@@ -186,7 +227,7 @@ def full_text(app: AppContext, paper_id: str) -> dict:
     _bad_eq_ids, bad_eq_ords = legacy_non_formula_equations(app, paper_id)
     items = [
         {"ord": r["ord"], "page": r["page"], "kind": "figure_text" if r["ord"] in bad_eq_ords else r["kind"], "section_title": r["section_title"], "section_id": _sec_id(r), "source": r["source"], "text": texts[r["ord"]],
-         "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]], "bold": _bold_of(r), "italic": _bold_of(r, "italic_json"), "math": _math_of(r, bar_variables)}
+         "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]], "bold": _bold_of(r), "italic": _bold_of(r, "italic_json"), "math": _math_of(r, bar_variables), "content": canonical_passage(texts[r["ord"]], _math_of(r, bar_variables))["nodes"]}
         for r in rows
     ]
     return {"count": len(items), "chars": sum(len(i["text"]) for i in items), "items": items, "revision": revision(app, paper_id)}
@@ -214,6 +255,7 @@ def get_passage(app: AppContext, paper_id: str, ord_: int) -> dict:
     texts, bar_variables = _display_texts(app, paper_id, [row])
     item = passage_dict(row, bar_variables=bar_variables)
     item["text"] = texts[ord_]
+    item["content"] = canonical_passage(item["text"], item.get("math", []))["nodes"]
     return item
 
 

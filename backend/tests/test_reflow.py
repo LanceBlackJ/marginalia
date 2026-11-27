@@ -127,6 +127,58 @@ def test_same_page_visual_position_wins_over_a_later_cross_page_mention():
     assert [p.kind for p in ps] == ["caption", "figure_text", "paragraph", "paragraph"]
 
 
+def test_top_of_later_page_float_does_not_move_before_the_document():
+    """后续页顶部的无引用图表应落在上一页之后，而不是整篇正文最前面。"""
+    ps = [
+        P(0, "paragraph", "Abstract and introduction.", page=1, box=(40, 100, 260, 180)),
+        P(1, "paragraph", "Methods begin on the next page.", page=2, box=(40, 260, 260, 320)),
+        P(2, "caption", "Table 1: Results", page=3, box=(40, 60, 260, 80)),
+        P(3, "figure_text", "rows and values", page=3, box=(40, 85, 260, 180)),
+        P(4, "paragraph", "The results are discussed below.", page=3, box=(40, 220, 260, 280)),
+    ]
+    figs = [NS(caption_ord=2, inner_ord=3, page=3, bbox=(40, 55, 260, 185), label="Table 1", kind="table")]
+    reflow(ps, figs, [])
+    assert [p.kind for p in ps] == ["paragraph", "paragraph", "caption", "figure_text", "paragraph"]
+
+
+def test_caption_note_below_float_is_not_a_body_paragraph():
+    ps = [
+        P(0, "caption", "Figure 2: Main result.", page=2, box=(300, 270, 500, 313)),
+        P(1, "figure_text", "chart labels", page=2, box=(300, 90, 500, 258)),
+        P(2, "paragraph", "Finetuned GPT-3 and prior best are from Cobbe et al. (2021).", page=2, box=(345, 314, 504, 335)),
+        P(3, "paragraph", "The next body paragraph starts here.", page=2, box=(40, 340, 260, 380)),
+    ]
+    figs = [NS(caption_ord=0, inner_ord=1, page=2, bbox=(300, 85, 500, 260), label="Figure 2", kind="figure")]
+    reflow(ps, figs, [])
+    assert [p.kind for p in ps] == ["caption", "figure_text", "paragraph"]
+    assert "Cobbe et al." in ps[0].text
+
+
+def test_author_fragment_swallowed_by_figure_region_returns_to_front():
+    ps = [
+        P(0, "front", "Honghao Pan, Hang Wang, Farshad Arvin, Senior Member, IEEE", page=1, box=(50, 121, 357, 132)),
+        P(1, "caption", "Fig. 1. The proposed method.", page=1, box=(301, 315, 552, 341)),
+        P(2, "figure_text", ", and Junyan Hu, Senior Member, IEEE", page=1, box=(303, 121, 549, 304)),
+    ]
+    figs = [NS(caption_ord=1, inner_ord=2, page=1, bbox=(303, 165, 549, 304), label="Fig. 1", kind="figure")]
+    reflow(ps, figs, [])
+    assert [p.kind for p in ps] == ["front", "caption"]
+    assert "Junyan Hu" in ps[0].text
+
+
+def test_publication_metadata_split_from_affiliation_stays_out_of_body():
+    ps = [
+        P(0, "paragraph", "Received 4 February 2026; accepted 23 May 2026. The authors are with", page=1,
+          box=(40, 620, 290, 690)),
+        P(1, "front", "3LE Durham, U.K. (e-mail: author@example.edu).", page=1,
+          box=(40, 620, 290, 690)),
+        P(2, "paragraph", "The introduction starts here.", page=1, box=(40, 720, 290, 750)),
+    ]
+    reflow(ps, [], [])
+    assert [p.kind for p in ps] == ["front", "paragraph"]
+    assert "The authors are with 3LE Durham" in ps[0].text
+
+
 def test_same_row_visual_groups_are_sorted_left_to_right():
     """同一横排的左表/右图不能因 y 坐标相差几像素而左右颠倒。"""
     ps = [

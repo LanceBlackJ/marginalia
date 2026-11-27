@@ -53,6 +53,26 @@ def test_apa_citations_in_text_map_to_the_right_entries():
     }
 
 
+def test_four_author_year_citation_group_keeps_all_candidates_and_deduplicates_exact_entries():
+    """组合引用不能只弹出前两条；重复抽取的同一条参考文献也不能制造假候选。"""
+    rows = [
+        {"ord": 0, "page": 9, "text": "Brown, T. B., Mann, B. (2020). Language models are few-shot learners. NeurIPS.", "bbox": [57, 100, 290, 110], "kind": "reference"},
+        {"ord": 1, "page": 9, "text": "Brown, T. B., Mann, B. (2020). Language models are few-shot learners. NeurIPS.", "bbox": [57, 111, 290, 121], "kind": "reference"},
+        {"ord": 2, "page": 9, "text": "Chowdhery, A., Narang, S. (2023). PaLM: Scaling language modeling with pathways. arXiv.", "bbox": [57, 122, 290, 132], "kind": "reference"},
+        {"ord": 3, "page": 9, "text": "Touvron, H., Martin, L. (2023). Llama 2: Open foundation and fine-tuned chat models. arXiv.", "bbox": [57, 133, 290, 143], "kind": "reference"},
+        {"ord": 4, "page": 9, "text": "OpenAI. (2023). GPT-4 technical report. arXiv preprint.", "bbox": [57, 144, 290, 154], "kind": "reference"},
+    ]
+    style, entries = split_entries(rows)
+    assert style == "author-year" and len(entries) == 4
+    body = [{"ord": 100, "kind": "paragraph", "text": "Prior work (Brown et al., 2020; Chowdhery et al., 2023; Touvron et al., 2023; OpenAI, 2023)."}]
+    marks = detect_all(body, [e.__dict__ for e in entries], style)[0]["markers"]
+    assert len(marks) == 1
+    assert marks[0]["text"] == "(Brown et al., 2020; Chowdhery et al., 2023; Touvron et al., 2023; OpenAI, 2023)"
+    assert len(marks[0]["refs"]) == 4
+    by_index = {e.index: e for e in entries}
+    assert {by_index[i].authors[0] for i in marks[0]["refs"]} == {"Brown, T. B.", "Chowdhery, A.", "Touvron, H.", "OpenAI"}
+
+
 def test_acl_style_full_names_with_hanging_indent():
     """ACL/NLP 论文常见格式：全名 + 年份 + 句点，没有括号；靠“首行顶格、续行缩进”分条，附录里混进来的正文段落不算参考文献。"""
     L, C = 72.0, 83.0

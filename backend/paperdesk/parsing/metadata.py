@@ -378,6 +378,9 @@ def extract_metadata(
     vm = VENUE_RE.search(front_text or "")
     if vm:
         venue = re.sub(r"\s+", " ", vm.group(1)).strip()
+        # Ordinals are often extracted as ``41 st``/``2 nd`` from a
+        # superscripted suffix. They are one token in the visible venue.
+        venue = re.sub(r"(?<=\d)\s+(?=(?:st|nd|rd|th)\b)", "", venue, flags=re.I)
         # “Transactions on Intelligent Systems, 2025, 20(3): 530-547”：来源只要刊名，年份、卷期、页码不属于它
         venue = re.sub(r"[,，;；]\s*(?:19|20)\d{2}\b.*$", "", venue).strip(" ,，;；.")
         md.venue = venue or None

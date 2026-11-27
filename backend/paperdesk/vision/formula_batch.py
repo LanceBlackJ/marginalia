@@ -15,6 +15,24 @@ from . import formula
 JOB_TYPE = "equations_latex"
 
 
+def _vision_ready(app: AppContext) -> bool:
+    """是否有可用视觉模型；没有时只允许沿用本地安全结果，不启动联网复核。"""
+    from ..ai import settings as ai_settings
+
+    cfg = ai_settings.public_settings(app)
+    return bool(cfg.get("has_api_key") and cfg.get("vision_model"))
+
+
+def _verified(hit: dict | None) -> bool:
+    """公式必须经过当前版本的视觉复核；MinerU/本地解析结果不算最终完成。"""
+    return bool(
+        hit
+        and hit.get("latex")
+        and hit.get("status") in ("ok", "review")
+        and str(hit.get("model") or "").endswith(formula.FORMULA_MODEL_TAG)
+    )
+
+
 def _equation_ids(app: AppContext, paper_id: str) -> list[int]:
     bad_ids, _bad_ords = reader.legacy_non_formula_equations(app, paper_id)
     with app.db.session() as conn:
@@ -29,13 +47,16 @@ def status(app: AppContext, paper_id: str) -> dict:
         hit = formula.get_cached(app, eid)
         if hit is None:
             continue
-        if hit["status"] in ("ok", "review") and hit["latex"]:
+        if _verified(hit):
             items.append({"equation_id": eid, "latex": hit["latex"], "confidence": hit["confidence"], "status": hit["status"],
-                          "warnings": hit["warnings"], "error": hit["error"]})
+                          "warnings": hit["warnings"], "error": hit["error"], "model": hit.get("model")})
             if hit["status"] == "review":
                 review += 1
         elif hit["status"] == "failed":
             failed += 1
+        else:
+            # 已有 MinerU/本地 LaTeX 但尚未经过视觉复核，仍然算待处理。
+            pass
     pending = max(0, len(ids) - len(items) - failed)
     return {"total": len(ids), "done": len(items) - review, "review": review, "failed": failed, "pending": pending,
             "complete": bool(ids) and pending == 0,
@@ -65,14 +86,15 @@ async def _run(app: AppContext, ctx: JobContext, paper_id: str) -> dict:
     todo = []
     for eid in _equation_ids(app, paper_id):
         hit = formula.get_cached(app, eid)
-        if hit is None or hit["status"] == "failed" or not hit.get("latex"):
+        if not _verified(hit):
             todo.append(eid)
+    vision_ready = _vision_ready(app)
     done = failed = 0
     for i, eid in enumerate(todo, 1):
         ctx.check_cancelled()
         eq = formula.load_equation(app, paper_id, eid)
         local_latex = formula.local_latex_from_text(eq["text"], eq["number"])
-        if local_latex:
+        if local_latex and not vision_ready:
             formula.store_latex(app, equation_id=eid, paper_id=paper_id, latex=local_latex)
             done += 1
             ctx.progress(i / len(todo), f"已识别 {done}/{len(todo)} 个公式" + (f"，{failed} 个失败" if failed else ""))
