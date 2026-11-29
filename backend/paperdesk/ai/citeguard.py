@@ -69,16 +69,35 @@ def math_spans(text: str, runs: list[dict] | None) -> list[tuple[int, int]]:
 
 
 def _find_math(text: str, src: str, start: int) -> tuple[int, int]:
-    """按原文定位公式；PDF 只在数学字符之间多插/少插空白时也要命中。"""
+    """按原文定位公式；PDF 只在数学字符之间多插/少插空白时也要命中。
+
+    解析/视觉复核得到的 ``src`` 和正文字层表示常不一致（例如 ``pθ(x)`` ↔
+    正文 ``p_{\theta}(x)``、``l_x`` ↔ ``l_x`` 的 LaTeX/Unicode 差异）。这类
+    完整公式若定位不到，翻译时不会被占位保护，LaTeX 原文会被直接发给模型，
+    导致翻译结果难以还原、整段被判“需要重试”。这里在精确/空白匹配失败后，
+    复用 inline_math 的容差指纹定位（和阅读渲染同一套规则），保证 src 与正文
+    表示不一致的公式也能被保护。
+    """
     exact = text.find(src, start)
     if exact >= 0:
         return exact, exact + len(src)
-    if not re.search(r"[\\_{}^=+\-*/()[\]·∙⋅×±≤≥≠≈∈∉≡−–]", src) or len(src) > 180:
+    if (not re.search(r"[\\_{}^=+\-*/()[\]·∙⋅×±≤≥≠≈∈∉≡−–]", src) and
+            not any(ch in inline_math.GREEK for ch in src)) or len(src) > 300:
         return -1, -1
+    # 空白宽容匹配（原逻辑）
     parts = [r"\s*" if ch.isspace() else re.escape(ch) for ch in src]
     pattern = re.compile(r"\s*".join(parts))
     hit = pattern.search(text, start)
-    return (hit.start(), hit.end()) if hit else (-1, -1)
+    if hit:
+        return hit.start(), hit.end()
+    # 容差指纹匹配：覆盖 LaTeX↔Unicode、缺下标分隔符等表示差异。
+    try:
+        for a, b in inline_math._math_text_spans(text, src):
+            if a >= start:
+                return a, b
+    except Exception:
+        pass
+    return -1, -1
 
 
 def mask(text: str, math: list[dict] | None = None, found: list[str] | None = None, formula_slots: set[int] | None = None) -> tuple[str, list[str]]:

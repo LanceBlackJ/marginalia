@@ -95,12 +95,22 @@ def _math_of(
             # 噪声和普通英文词会被拒掉。ai_checked 只是“已人工/视觉确认过”
             # 的加分项：确认过的一律渲染，但是否渲染不再以它为条件。
             reviewed = bool(item.get("ai_checked")) and item.get("ai_model") == inline_math_review_tag()
-            if inline_math.is_noise_inline_math(item["tex"], item.get("src")):
+            _tex = item.get("tex") or ""
+            _single_letter = len(_tex.strip()) == 1 and _tex.strip().isalpha()
+            if inline_math.is_noise_inline_math(item["tex"], item.get("src"), reviewed):
                 # PDF 文字层噪声/明显非公式（普通英文词、孤立字母、裸括号、
                 # 纯数字等）永远不渲染——历史 ai_checked 标记可能是噪声误标，
                 # 不能绕过这一步。
-                item["tex"] = None
-            elif not (reviewed or inline_math.is_renderable_inline_math(item["tex"], item.get("src"))):
+                #
+                # 例外：孤立*单字母*候选（``s``/``w``/``p``/``V``/``θ``）歧义高，
+                # 可能是真公式变量（``where x``/``x is``/``V(s)`` 等定义语境），
+                # 也可能是正文字母。这里不急着按噪声一刀切丢光，交给
+                # canonical 的逐处语境判断（_likely_plain_single_letter）决定哪
+                # 一处是变量再渲染，避免把 ``V(s)`` 里的变量丢成纯文本。只有
+                # 非单字母的明显噪声才在此直接放弃。
+                if not _single_letter:
+                    item["tex"] = None
+            elif not (reviewed or inline_math.is_renderable_inline_math(item["tex"], item.get("src"), reviewed)):
                 item["tex"] = None
         if item.get("src"):
             item["src"] = inline_math.normalize_math_text(item["src"], bar_variables)

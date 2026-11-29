@@ -101,6 +101,29 @@ def required(text: str, bold: list[str] | None = None, italic: list[str] | None 
     return set(_TAG.findall(masked))
 
 
+# 样式标记本身只是让译文呈现加粗/斜体的一种手段。落到句子里的连词、介词、
+# 冠词等极短的功能词（or、and、in、the…）被译成中文后（如 “or”→“或”），模型
+# 几乎必然丢掉对应的样式标记，没法原样保留。要求这些词的样式标记必须一一出现
+# 会让整段免费的译文被当作“翻译失败”重试。这里只对这类极短功能词放行。
+_SHORT_STYLE_WORDS = frozenset(
+    "a an and as at be by do for he if in is it me my no of on or so the to up us we am go oh ok with from over under".split()
+)
+
+
+def _marker_words(text: str, bold: list[str] | None = None, italic: list[str] | None = None) -> dict[str, str]:
+    """把每个样式标记对应到它覆盖的原文（用于决定标记被丢掉时是否可容忍）。"""
+    spans = _spans(text, bold, "B") + _spans(text, italic, "I")
+    merged: dict[tuple[int, int], set[str]] = {}
+    for a, b, kind in spans:
+        merged.setdefault((a, b), set()).add(kind)
+    numbers = {key: i + 1 for i, key in enumerate(sorted(merged))}
+    out: dict[str, str] = {}
+    for (a, b), kinds in sorted(merged.items()):
+        for kind in sorted(kinds):
+            out[f"PD{kind}{numbers[(a, b)]}"] = re.sub(r"[^A-Za-z ]+", " ", text[a:b]).strip().lower()
+    return out
+
+
 def valid(source: str, translated: str, bold: list[str] | None = None, italic: list[str] | None = None) -> bool:
     """检查样式标记是否完整、成对、顺序合法；没有样式要求时直接通过。"""
     translated = canonicalize(translated)
@@ -109,6 +132,20 @@ def valid(source: str, translated: str, bold: list[str] | None = None, italic: l
         # 模型不应凭空留下内部标记；否则这些标记会污染复制、划词翻译和导出。
         return not _TAG.search(translated or "")
     actual = _TAG.findall(translated or "")
+    if set(actual) != expected or len(actual) != len(expected):
+        # 模型把个别极短功能词的样式标记丢掉（如斜体 “or”→“或”）不应让整段免费译文
+        # 作废。把这类只覆盖极短功能词的标记视作“可丢”，从要求集合里去掉再比较。
+        tol_names = set()
+        for m in (expected - set(actual)):
+            close = m.startswith("⟪/")
+            tol_names.add(m[3:-1] if close else m[1:-1])
+        if tol_names:
+            words = _marker_words(source, bold, italic)
+            droppable = {n for n in tol_names
+                         if all(w in _SHORT_STYLE_WORDS for w in words.get(n, "").split())}
+            if droppable:
+                expected = {m for m in expected
+                            if (m[3:-1] if m.startswith("⟪/") else m[1:-1]) not in droppable}
     if set(actual) != expected or len(actual) != len(expected):
         return False
     stack: list[str] = []

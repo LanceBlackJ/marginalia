@@ -25,7 +25,9 @@ class TaskType(str, Enum):
     VISION = "vision"  # 带截图的识别任务（公式转写、框架图/图表/表格抽取）
 
 
-FAST_TASKS = {TaskType.TRANSLATE, TaskType.EXPLAIN, TaskType.SUMMARIZE, TaskType.TERM, TaskType.QUERY_PLAN}
+FAST_TASKS = {TaskType.EXPLAIN, TaskType.SUMMARIZE, TaskType.TERM, TaskType.QUERY_PLAN}
+# TRANSLATE 不走快速模型：论文翻译含大量行内公式，快速模型（如 DeepSeek）会
+# 打乱数学占位符的变量（s→a、p/s/w 混排、把 ⟦n⟧ 引用弄成乱码）。翻译必须用强模型。
 
 _RULES: list[tuple[TaskType, re.Pattern]] = [
     (TaskType.FORMULA, re.compile(r"公式|推导|符号|方程|equation|derive|derivation|\beq\.?\s*\(?\d|损失函数|loss function", re.I)),

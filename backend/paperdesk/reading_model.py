@@ -13,6 +13,7 @@ shown as the original PDF/vector fallback by the reader.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 from typing import Any, Iterable
 
 from .parsing import inline_math
@@ -24,11 +25,16 @@ class InlineNode:
     text: str
     tex: str | None = None
     status: str = "plain"
+    start: int | None = None
+    end: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         value: dict[str, Any] = {"kind": self.kind, "text": self.text, "status": self.status}
         if self.tex is not None:
             value["tex"] = self.tex
+        if self.start is not None and self.end is not None:
+            value["start"] = self.start
+            value["end"] = self.end
         return value
 
 
@@ -65,6 +71,175 @@ def _looks_like_prose_word(span_text: str) -> bool:
     return all(ch.isalnum() for ch in span_text) and any(ch.isascii() for ch in span_text)
 
 
+# 单字母公式候选的逐处语境判定：lorcid 单字母候选（``src``/``tex`` 是一个字母，
+# 可能是 ``s``/``w``/``p``/``V``，也可能是希腊 ``θ``/``γ``）既可能是真公式变量
+# （``where x``、``x is ...``、``V(s)``、``x = ...`` 定义/数学语境），也可能是
+# 正文字母（冠词 ``a``、词内字母）。这类候选数量少、歧义高，逐处用项目已有的
+# 语境规则 ``_likely_plain_single_letter`` 判断该处该不该渲染，避免把它们一刀切
+# 当成噪声丢掉（丢掉了 ``V(s)`` 里的变量、也避免了把 ``a node`` 的冠词渲染掉）。
+# ``_likely_plain_single_letter`` 返回 True 表示“只是正文”，False 表示“是变量”。
+_SINGLE_LETTER_CTX = None  # 延迟初始化：正则边界符
+
+
+def _require_single_letter_ctx(text: str) -> None:
+    global _SINGLE_LETTER_CTX
+    if _SINGLE_LETTER_CTX is None:
+        _SINGLE_LETTER_CTX = re.compile(
+            r"(?<![A-Za-z0-9_\u0370-\u03ff])([A-Za-z\u0370-\u03ff])(?![A-Za-z0-9_\u0370-\u03ff])"
+        )
+
+
+# 跟在歧义字母（``a``/``A``/``I``）后面不构成“变量”的前置词：若歧义字母后紧跟
+# 一个普通英文单词（而不是数学标点/运算符/定义动词），那它是英文冠词/代词，
+# 不是变量。真正作为变量的 ``a`` 后面只会接数学边界（``,``/``)``/``=``/运算符）
+# 或定义动词（``where a is``、``let a be``）。
+_DEF_VERB_AFTER = frozenset({"is", "are", "was", "were", "be", "being",
+                             "denote", "denotes", "denoting", "represent",
+                             "represents", "representing", "as", "a", "an"})
+
+
+def _risky_followed_by_plain_word(text: str, a: int, b: int, letter: str) -> bool:
+    """歧义字母（a/A/I）后紧跟普通英文名词 → 是冠词/代词，不渲染。
+
+    视觉模型对整段裁剪图会把斜体词（如 ``a backpropagation`` 里斜体的
+    ``backpropagation``）误判成变量，连带把冠词 ``a`` 也判成变量。此时按“变量
+    后面不直接跟普通英文名词”这一事实兜底：``a backpropagation``、``a model``、
+    ``a node`` 里 ``a`` 是冠词。
+    """
+    rest = text[b:]
+    m = re.match(r"\s*([A-Za-z]{2,})", rest)
+    if not m:
+        return False
+    word = m.group(1).lower()
+    return word not in _DEF_VERB_AFTER
+
+
+def _single_letter_occurrences(text: str, letter: str, verified: bool = False) -> list[tuple[int, int]]:
+    """返回正文中 `letter` 作为“孤立单字母”出现的所有位置（每个都是变量语境）。
+
+    只匹配没有被其它字母/数字包裹的单字母（``(?<!.)x(?!.)``），这样 ``process``
+    里的 ``s``、``a node`` 的冠词 ``a`` 不会被命中；命中的每个位置再用项目既有的
+    语境规则 ``_likely_plain_single_letter`` 复核——它是专门判定“孤立字母是正文
+    还是变量”的函数（``where x`` / ``let x`` / ``x is`` / 紧邻数学边界符算变量）。
+
+    ``verified=True`` 表示这个单字母已被视觉模型确认为数学变量（``ai_checked``）：
+    视觉是比规则更可靠的判定（规则对 ``original input x`` 这类“名词 + 变量”歧义
+    判不准），因此直接按变量渲染所有孤立出现，跳过 ``_likely_plain_single_letter``
+    的“正文”否决。``a``/``I`` 这类本身也是英文冠词/代词的字母除外——它们歧义最高，
+    即使视觉说像变量也仍走规则把关，避免把 ``a node`` 的冠词渲染成公式。
+    """
+    if not text or not letter:
+        return []
+    _require_single_letter_ctx(text)
+    pat = _SINGLE_LETTER_CTX
+    # 既是变量又常当英文冠词/代词的字母：视觉确认也不能绕过正文守卫。
+    risky = letter in ("a", "A", "I")
+    out: list[tuple[int, int]] = []
+    for m in pat.finditer(text):
+        if m.group(1) != letter:
+            continue
+        a, b = m.span()
+        if verified and not risky:
+            out.append((a, b))  # 视觉已确认是变量：全部按变量渲染
+            continue
+        if verified and risky and _risky_followed_by_plain_word(text, a, b, letter):
+            continue  # 视觉误判冠词（``a backpropagation``）：后接普通英文名词，按正文
+        if not inline_math._likely_plain_single_letter(text, a, b):
+            out.append((a, b))  # 语境判定为“变量”，渲染
+    return out
+
+
+# 自动补齐用的定义动词：``x is ...`` / ``x denotes ...`` / ``x represents ...``。
+_DEF_VERBS = frozenset({"is", "are", "was", "were", "denote", "denotes", "denoting",
+                        "represent", "represents", "representing", "being", "be"})
+# 自动补齐用的前置定义词：``where x ...`` / ``let x ...`` / ``denote x ...``。
+# 只保留“直接引出变量”的强定义词；``with``/``given``/``for``/``as``/``consider``
+# 等词在正文里常见于普通短语（``with a ...``、``given a ...``、``as a ...``），
+# 会把冠词 ``a`` 误判成变量（如 ``provided it with a diverse set``），故不使用。
+_DEF_PREFIX = frozenset({"where", "let", "denote", "denotes", "define",
+                         "defines", "variable", "parameter"})
+# 自动补齐时必须排除的限定词/冠词：``where a node``、``let the``、``define this``
+# 里紧跟定义词的 ``a``/``the``/``this`` 是冠词，不是变量。这些只有在“已有候选”
+# 背书时才值得渲染，无候选的自动补齐一律跳过，避免 ``where a susceptible node``
+# 把冠词 ``a`` 误判成变量。
+_DETERMINERS = frozenset({
+    "a", "an", "the", "this", "that", "these", "those", "each", "every", "both",
+    "either", "neither", "some", "any", "no", "all", "many", "much", "few",
+    "several", "other", "another", "such", "which", "what", "its", "our", "their",
+})
+
+
+def _auto_complete_variable(text: str, a: int, b: int) -> bool:
+    """更严格的“无候选自动补齐”判定：只认清楚的定义语境，避免误伤普通散文。
+
+    普通候选版本（``_likely_plain_single_letter``）允许“紧邻逗号”（``s, w`` 里
+    的 ``w``）算变量——那是给“已有候选”的公式用的，够安全。但自动补齐是凭空
+    生成变量（没有候选背书），必须更保守：逗号不算数学边界，否则 ``a, b and c``
+    这种枚举里的冠词/词头会被误渲染。这里只认：数学运算符紧邻、或明显的定义
+    动词（``x is``/``x denotes``）、或前置定义词（``where x``/``let x``）。
+    """
+    letter = text[a:b].strip()
+    if len(letter) != 1 or not letter.isalpha():
+        return False
+    left = next((c for c in reversed(text[:a]) if not c.isspace()), "")
+    right = next((c for c in text[b:] if not c.isspace()), "")
+    # 连字符序列里的字母（``Section II-I-B``、``a-b-c`` 章节号/复合编号）是
+    # 英文连字符连接的一组字母，不是数学变量表达式：只要字母的任一侧是 ``-``/``–``/
+    # ``−`` 且连字符的另一侧仍是字母/数字（如 ``I-B``、``II-I`` 里的 ``I``/``B``），
+    # 就不自动渲染。真正的数学连字符（``x-y``）两侧通常是数字或已带数学结构，不
+    # 会是“字母-字母-…-字母”的纯连字符编号。
+    def _hyphen_other_side_is_letter(idx: int, side: str) -> bool:
+        if side == "left":
+            # text[:idx] 以连字符结尾，看连字符前是否紧跟字母/数字（回退跳过空格）
+            i = idx - 1
+            while i >= 0 and text[i].isspace():
+                i -= 1
+            if i >= 0 and text[i] in "-–−":
+                i2 = i - 1
+                while i2 >= 0 and text[i2].isspace():
+                    i2 -= 1
+                return i2 >= 0 and text[i2].isalnum()
+            return False
+        else:
+            i = idx
+            while i < len(text) and text[i].isspace():
+                i += 1
+            if i < len(text) and text[i] in "-–−":
+                i2 = i + 1
+                while i2 < len(text) and text[i2].isspace():
+                    i2 += 1
+                return i2 < len(text) and text[i2].isalnum()
+            return False
+    if (left in "-–−" and _hyphen_other_side_is_letter(a, "left")) or (
+        right in "-–−" and _hyphen_other_side_is_letter(b, "right")
+    ):
+        return False
+    # 紧邻数学运算符/括号（真正的公式边界）。left/right 为空表示在文本开头/结尾，
+    # 空串是任意字符串的子串，直接对运算符串做 ``in`` 会误判为 True，故先判非空。
+    if left and left in "=+-−*/<>∈∑∫^_([{":
+        return True
+    if right and right in "=+-−*/<>∈∑∫^_)]}":
+        return True
+    if left == ",":
+        # 逗号后的单字母不自动补齐变量（``a, b and c`` 的枚举），除非后面是定义动词。
+        pass
+    # 文本定义语境（``w is`` / ``where w``）里的单字母不能是冠词/限定词，否则
+    # ``where a susceptible node`` 里的冠词 ``a`` 会被误判成变量。``a``/``an``/``the``
+    # 等只有“已有候选”背书时才值得渲染，无候选的自动补齐一律跳过。
+    if letter.lower() in _DETERMINERS:
+        return False
+    # 后面紧跟定义动词：``w is`` / ``s denotes``
+    m_right = re.match(r"\s*([A-Za-z]+)", text[b:])
+    if m_right and m_right.group(1).lower() in _DEF_VERBS:
+        return True
+    # 前面是定义词：``where w`` / ``let w`` / ``for w``
+    m_left = re.search(r"([A-Za-z]+)\s*$", text[:a])
+    if m_left and m_left.group(1).lower() in _DEF_PREFIX:
+        return True
+    return False
+
+
+
 def _src_has_math_structure(src: str) -> bool:
     """候选 src 里是否含有公式结构信号（下标/上标/命令/希腊/运算符）。"""
     if not src:
@@ -96,6 +271,14 @@ def canonical_inline_nodes(text: str, runs: Iterable[dict[str, Any]] | None = No
         # 同一候选可能在正文里出现多次（如 ``l_x`` 在一句里出现两遍），应
         # 每处都渲染成公式。逐个从头定位后，再向后扫描后续出现，收集全部
         # 相互不重叠的跨度；重叠关系统一交给下面的 max-wins 去解决。
+        is_single_letter = len(tex) == 1 and tex.isalpha()
+        if is_single_letter:
+            # 孤立单字母公式候选（``s``/``w``/``p``/``V``/``θ`` 等）：歧义高，
+            # 不能拿整条去定位全文（会命中词内字母）。改为逐处扫描“孤立单字母”，
+            # 每处用语境规则判断是变量（渲染）还是正文（跳过）。
+            for sa, sb in _single_letter_occurrences(value, tex, bool(run.get("ai_checked"))):
+                located.append((sa, sb, tex, bool(run.get("ai_checked"))))
+            continue
         first = _span(value, src, tex)
         if first is None:
             continue
@@ -139,12 +322,45 @@ def canonical_inline_nodes(text: str, runs: Iterable[dict[str, Any]] | None = No
             del matches[i]
         matches.append((start, end, tex, verified))
     matches.sort()
+    # —— 自动补齐“定义语境”的孤立单字母变量 ——
+    # 某些论文的 math_json 里没有给这类单字母建候选（如 ``w is the exploration
+    # weight`` 里的 ``w`` 只有合并候选 ``s, w``，没有独立的 ``w``）。当本段已经
+    # 有真实数学节点（证明这段正文确有公式）时，对正文里**定义语境**（``where x`` /
+    # ``let x`` / ``x is`` / 紧邻数学边界符）的孤立单字母，即便没有候选也自动渲染，
+    # 让 ``V(s)`` 的变量、``w is``/``p is``/``m is`` 这类变量定义补齐。纯文字段落
+    # （matches 为空）不触发，避免把普通正文的单字母乱渲染成公式。
+    if matches:
+        _require_single_letter_ctx(value)
+        covered = set()
+        for ms, me, _t, _v in matches:
+            covered.add((ms, me))
+        covered_intervals = sorted((a, b) for a, b, _t, _v in matches)
+
+        def _covered_by_math(idx: int) -> bool:
+            for a, b_ in covered_intervals:
+                if a <= idx < b_:
+                    return True
+                if a > idx:
+                    break
+            return False
+
+        extra: list[tuple[int, int, str, bool]] = []
+        for m in _SINGLE_LETTER_CTX.finditer(value):
+            a, b = m.span()
+            if _covered_by_math(a):
+                continue
+            letter = value[a:b]
+            if _auto_complete_variable(value, a, b):
+                extra.append((a, b, letter, False))
+        if extra:
+            matches.extend(extra)
+            matches.sort()
     out: list[InlineNode] = []
     pos = 0
     for start, end, tex, _verified in matches:
         if start > pos:
-            out.append(InlineNode("text", value[pos:start]))
-        out.append(InlineNode("math", value[start:end], tex, "verified"))
+            out.append(InlineNode("text", value[pos:start], start=pos, end=start))
+        out.append(InlineNode("math", value[start:end], tex, "verified", start=start, end=end))
         pos = end
     if pos < len(value) or not out:
         out.append(InlineNode("text", value[pos:]))

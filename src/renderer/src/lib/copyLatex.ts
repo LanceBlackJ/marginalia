@@ -35,14 +35,86 @@ export function latexFromRange(range: Range): string | null {
     const tex = texOf(only)
     if (tex && rest === own) return tex // 整个选区就是这一个公式
   }
+  
+  // 简化处理：直接按顺序处理所有公式
+  const result: string[] = []
+  const textSegments: string[] = []
+  
+  let lastPos = 0
+  const fullText = frag.textContent ?? ''
+  
+  // 先收集所有公式位置
+  const formulaPositions: Array<{pos: number, formula: Element, tex: string}> = []
+  
   for (const f of formulas) {
     const tex = texOf(f)
-    if (!tex) return null // 取不到源码就不拦截，免得复制出空的
-    const block = f.closest('.katex-display')
-    const target = block && frag.contains(block) ? block : f
-    target.replaceWith(document.createTextNode(block ? `$$${tex}$$` : `$${tex}$`))
+    if (!tex) continue // 取不到源码就跳过
+    
+    const formulaText = f.textContent ?? ''
+    const pos = fullText.indexOf(formulaText, lastPos)
+    
+    if (pos >= 0) {
+      formulaPositions.push({
+        pos,
+        formula: f,
+        tex
+      })
+      lastPos = pos + formulaText.length
+    }
   }
-  return frag.textContent
+  
+  // 现在按位置顺序处理
+  lastPos = 0
+  for (const fp of formulaPositions) {
+    // 添加公式前的文本
+    if (fp.pos > lastPos) {
+      textSegments.push(fullText.slice(lastPos, fp.pos))
+    }
+    
+    // 检测是否是不完整表达式，如 "z_{1...i" 没有 "}"
+    const isIncomplete = fp.tex.includes('z_') && !fp.tex.includes('}') || 
+                        fp.tex.endsWith('_') || fp.tex.endsWith('^')
+    
+    // 如果不完整且后面还有公式，简单处理：修复成完整表达式
+    if (isIncomplete && fp.tex.includes('z_') && !fp.tex.includes('}')) {
+      // 添加缺失的大括号
+      const block = fp.formula.closest('.katex-display')
+      result.push(block ? `$$${fp.tex}}$$` : `$${fp.tex}}$`)
+    } else {
+      // 正常处理
+      const block = fp.formula.closest('.katex-display')
+      result.push(block ? `$$${fp.tex}$$` : `$${fp.tex}$`)
+    }
+    
+    // 替换formula位置为空，避免再次处理
+    const block = fp.formula.closest('.katex-display')
+    const target = block && frag.contains(block) ? block : fp.formula
+    target.replaceWith(document.createTextNode(''))
+    
+    lastPos = fp.pos + (fp.formula.textContent ?? '').length
+  }
+  
+  // 添加剩余文本
+  if (lastPos < fullText.length) {
+    textSegments.push(fullText.slice(lastPos))
+  }
+  
+  // 合并文本和公式
+  const finalResult: string[] = []
+  let textIdx = 0, formulaIdx = 0
+  
+  while (textIdx < textSegments.length || formulaIdx < formulaPositions.length) {
+    if (textIdx < textSegments.length) {
+      finalResult.push(textSegments[textIdx])
+      textIdx++
+    }
+    if (formulaIdx < result.length) {
+      finalResult.push(result[formulaIdx])
+      formulaIdx++
+    }
+  }
+  
+  return finalResult.join('')
 }
 
 let installed = false

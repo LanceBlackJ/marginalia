@@ -27,9 +27,11 @@ from ..db import register_schema
 from ..jobs import JobContext, JobManager
 from ..llmjson import extract_json
 from ..parsing import inline_math
+from ..parsing.inline_letters import _page_letters as _page_italic_letters
+from ..parsing.inline_letters import _spans as _inline_letter_spans
 from ..util import ApiError, dumps, loads, utcnow
 from . import formula, math_local
-from .images import crop_png
+from .images import crop_png, paper_pdf_path
 
 JOB_TYPE = "inline_math_ai"
 LOCAL_MODEL = "texify"
@@ -190,7 +192,81 @@ def _candidates(app: AppContext, paper_id: str) -> list[dict]:
             stored_idx = next((j for j, old in enumerate(stored) if old.get("src") == src), -1)
             out.append({"ord": r["ord"], "idx": stored_idx, "key": cand_key(page, bbox, src), "page": page, "bbox": bbox, "src": src,
                         "line": m.get("line") or bbox, "current": m.get("tex") or ""})
+    out.extend(_single_letter_candidates(app, paper_id, rows))
     return out
+
+
+# 正文里的孤立单字母（前后都不是字母数字），可能是斜体/数学字体的变量。
+_ISO_LETTER_RE = re.compile(r"(?<![A-Za-z0-9\u0370-\u03ff])([A-Za-z\u0370-\u03ff])(?![A-Za-z0-9_\u0370-\u03ff])")
+
+
+def _occurrences_of(text: str, ch: str) -> list[tuple[int, int, str]]:
+    """正文里字母 ``ch`` 的所有孤立出现 [(start, end, ch)]，供单字母视觉候选判断真缺口。"""
+    return [(m.start(), m.end(), m.group(1)) for m in _ISO_LETTER_RE.finditer(text) if m.group(1) == ch]
+
+
+def _single_letter_candidates(app: AppContext, paper_id: str, rows: list) -> list[dict]:
+    """把正文里“斜体 / 数学字体的孤立单字母”也交给视觉确认。
+
+    规则对 ``original input x`` 这类"名词 + 变量"的引入（x 前面是 input）判不准，有的
+    段落误当成正文、有的当成变量。孤立单字母歧义高，不必靠规则猜：把这类字母裁成图
+    让视觉模型看它是不是数学变量——是才渲染，不是（冠词 a/I、普通字母）就不渲染。
+
+    只挑**规则当前判不成变量**的孤立单字母送视觉（即既有公式覆盖不了、``_likely_plain_single_letter``
+    又当成正文的）；已经在渲染的字母一律不打扰，避免浪费视觉调用、也避免视觉误判已
+    正确的公式。只有 PDF 里确实是斜体/数学字体的才认，普通正文字母不送。
+    """
+    extra: list[dict] = []
+    by_page: dict[int, list] = {}
+    for r in rows:
+        if r["kind"] in ("paragraph", "caption") and r["page"]:
+            by_page.setdefault(int(r["page"]), []).append(r)
+    if not by_page:
+        return extra
+    try:
+        import pymupdf
+        doc = pymupdf.open(str(paper_pdf_path(app, paper_id)))
+    except Exception:
+        return extra
+    try:
+        for pno, ps in by_page.items():
+            if not 1 <= pno <= doc.page_count:
+                continue
+            try:
+                letters = _page_italic_letters(doc[pno - 1])  # [(ch, (x0,y0,x1,y1), math_font)]
+            except Exception:
+                continue
+            if not letters:
+                continue
+            for r in ps:
+                text = str(r["text"] or "")
+                if not text:
+                    continue
+                x0, y0, x1, y1 = r["x0"], r["y0"], r["x1"], r["y1"]
+                stored = loads(r["math_json"], []) if r["math_json"] else []
+                existing = {(s, e) for s, e, _run in _inline_letter_spans(text, stored)}
+                # 该段里这个字母是不是斜体/数学字体（有任意一处在该段框内即可）
+                italic_chars = {lch for lch, (bx0, by0, bx1, by1), _lf in letters
+                                if x0 - 3 <= (bx0 + bx1) / 2 <= x1 + 3 and y0 - 3 <= (by0 + by1) / 2 <= y1 + 3}
+                # 逐字母：先看这个字母在该段是否有“规则判不了”的孤立出现——有才送视觉。
+                # 判定针对**整段该字母**（视觉确认后该字母所有孤立出现都按变量处理），
+                # 所以只要任意一处是“未被覆盖且规则当正文”的真缺口，就值得让视觉裁定。
+                for ch in dict.fromkeys(m.group(1) for m in _ISO_LETTER_RE.finditer(text)):
+                    if ch not in italic_chars:
+                        continue  # 该段里这个字母不是斜体/数学字体：普通正文，不送视觉
+                    if any(
+                        not any(a < e and b > s for s, e in existing)
+                        and inline_math._likely_plain_single_letter(text, a, b)
+                        for a, b, _c in _occurrences_of(text, ch)
+                    ):
+                        first = next(a for a, b, _c in _occurrences_of(text, ch))
+                        key = cand_key(pno, [x0, y0, x1, y1], f"var:{ch}:{first}")
+                        extra.append({"ord": r["ord"], "idx": -1, "key": key, "page": pno,
+                                      "bbox": [x0, y0, x1, y1], "src": ch, "current": "",
+                                      "single_letter": True, "pos": first})
+    finally:
+        doc.close()
+    return extra
 
 
 def _cache(app: AppContext, paper_id: str) -> dict[str, dict]:
@@ -232,10 +308,29 @@ def _apply(app: AppContext, paper_id: str, cands: list[dict], cache: dict[str, d
     n = 0
     with app.db.session() as conn:
         for ord_, items in by_ord.items():
-            row = conn.execute("SELECT math_json FROM passages WHERE paper_id = ? AND ord = ?", (paper_id, ord_)).fetchone()
+            row = conn.execute(
+                "SELECT math_json, x0, y0, x1, y1 FROM passages WHERE paper_id = ? AND ord = ?",
+                (paper_id, ord_),
+            ).fetchone()
             if row is None:
                 continue
             arr = loads(row["math_json"], [])
+            px0, py0, px1, py1 = row["x0"] or 0, row["y0"] or 0, row["x1"] or 0, row["y1"] or 0
+            parea = max(1e-6, (px1 - px0) * (py1 - py0))
+
+            def _sane_bbox(src: str, bbox) -> list:
+                """持久化前把单字母／任何公式的整段级 bbox 收紧：单字母不可能覆盖段落
+                的大半面积。渲染/翻译定位靠 text `src`，不靠 bbox，所以这里丢掉
+                整段级 bbox 是安全的（此前整段 bbox 会把翻译占位掩码打乱——见 ord=30
+                的 `a` 乱码问题）。"""
+                b = bbox
+                ba = 1e-6
+                if b and len(b) == 4:
+                    ba = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+                if parea > 0 and ba / parea > 0.5:
+                    return [px0, py0, px0, py0]  # 极小占位，不再冒充整段框
+                return b
+
             for it in items:
                 if it["idx"] >= 0 and it["idx"] < len(arr) and arr[it["idx"]].get("src") == it["src"]:
                     old = arr[it["idx"]].get("tex") or ""
@@ -245,11 +340,15 @@ def _apply(app: AppContext, paper_id: str, cands: list[dict], cache: dict[str, d
                     arr[it["idx"]]["ai"] = True
                     arr[it["idx"]]["ai_checked"] = True
                     arr[it["idx"]]["ai_model"] = INLINE_MODEL_TAG
+                    if it["bbox"]:
+                        nb = _sane_bbox(it["src"], it["bbox"])
+                        arr[it["idx"]]["bbox"] = nb
                     n += 1
                 elif it["idx"] < 0 and it["tex"] and not any(x.get("src") == it["src"] for x in arr):
                     # 文字层裸 TeX 没有原始 math_json 条目；视觉核对后补成可追踪的行内公式。
-                    arr.append({"src": it["src"], "tex": it["tex"], "page": it["page"], "bbox": it["bbox"],
-                                "line": it.get("line") or it["bbox"], "ai": True,
+                    bb = _sane_bbox(it["src"], it["bbox"])
+                    arr.append({"src": it["src"], "tex": it["tex"], "page": it["page"], "bbox": bb,
+                                "line": it.get("line") or bb, "ai": True,
                                 "ai_checked": INLINE_MODEL_TAG in str(hit.get("model") or ""),
                                 "ai_model": INLINE_MODEL_TAG})
                     n += 1
@@ -261,6 +360,129 @@ def pending(app: AppContext, paper_id: str) -> int:
     """还需要问模型的候选数（缓存里已有结论的不算）。"""
     cache, ready = _cache(app, paper_id), _vlm_ready(app)
     return sum(1 for c in _candidates(app, paper_id) if _needs_work(cache.get(c["key"]), ready))
+
+
+# 单字母变量的视觉判定提示：规则对 ``original input x`` 这类“名词+变量”判不准，
+# 交给视觉模型看斜体排版判断是不是数学变量。只让模型回答 yes/no，不转写公式。
+# 每张图对应“图 k”，必须用数字 k 作为 JSON 键（模型有时会用字母做键，解析端会兼容）。
+_SINGLE_LETTER_PROMPT = (
+    "下面每张图都是从论文正文裁出的一个小片段，图里有一个**斜体/数学字体的孤立单个字母**"
+    "（可能是变量，也可能是普通英文里的冠词 a/an/the、代词 I、或普通词的一部分）。"
+    "请判断每张图里那个孤立字母是**数学变量**（作为变量、下标、函数参数出现）"
+    "还是**普通正文**。严格按图的顺序用编号（图 1、图 2……）输出 JSON："
+    "{\"results\":{\"1\":\"yes\",\"2\":\"no\",...}}。1 是变量写 yes，是正文写 no。"
+    "编号必须是数字 1、2、3……"
+)
+
+
+async def _verify_single_letters(app: AppContext, ctx: JobContext, paper_id: str, service, provider,
+                                 models: list[str], cache: dict[str, dict]) -> int:
+    """单独处理规则判不了的孤立单字母变量：裁图送视觉问“是变量还是正文”。
+
+    公式转写管线用 ``plausible(src, tex)`` 核对整条公式，单字母 ``x`` 无法用那种
+    方式通过（视觉整段转写的骨架不会恰好等于 ``x``）。这里改为专用的 yes/no 判定：
+    视觉确认是变量的字母，写 cache 让 ``_apply`` 以 ``ai_checked=True`` 持久化，
+    渲染端据此把它按变量渲染（``a``/``I`` 等冠词代词除外，仍走规则把关）。
+    """
+    todo = [c for c in _candidates(app, paper_id)
+            if c.get("single_letter") and _needs_work(cache.get(c["key"]), False)] or []
+    if not todo or not models:
+        return 0
+    n = 0
+    batch = 6
+    for start in range(0, len(todo), batch):
+        ctx.check_cancelled()
+        group = todo[start:start + batch]
+        pngs = [crop_png(app, paper_id, c["page"], _single_bbox(c), DPI, pad=3.0) for c in group]
+        q = _SINGLE_LETTER_PROMPT
+        content: list[dict] = [{"type": "text", "text": q}]
+        srcs: list[str] = []
+        for k, (_c, png) in enumerate(zip(group, pngs), 1):
+            content.append({"type": "text", "text": f"图 {k}（这个字母是：{_c['src']}）"})
+            content.append(image_part(png))
+            srcs.append(_c["src"])
+        messages = [{"role": "user", "content": content}]
+        for m in models:
+            usage_log.record_request(
+                app, task_type="vision_inline_math", model=m, paper_id=paper_id, passage_ords=[],
+                chars_sent=0, includes={"images": True},
+                summary=f"发送 {len(group)} 张单字母上下文小截图，让视觉判定是否是数学变量",
+            )
+        replies = await asyncio.gather(*(_ask_single(service, provider, m, srcs, messages, paper_id) for m in models))
+        verdicts = _merge_verdicts(replies, len(group)) if any(r is not None for r in replies) else {}
+        rows = []
+        for i, c in enumerate(group, 1):
+            yes = verdicts.get(i) is True
+            if yes:
+                rows.append((paper_id, c["key"], c["src"], "ok", "+".join(models) + INLINE_MODEL_TAG, utcnow()))
+                n += 1
+            else:
+                rows.append((paper_id, c["key"], "", "failed", "+".join(models) + INLINE_MODEL_TAG, utcnow()))
+        _save_rows(app, rows)
+        ctx.progress(min(1.0, (start + len(group)) / max(1, len(todo))), f"已判定 {start + len(group)}/{len(todo)} 个单字母变量")
+    return n
+
+
+def _single_bbox(c: dict) -> tuple[float, float, float, float]:
+    """单字母候选的裁剪框：取字母所在行的区域（左右放宽、上下留白），视觉看清上下文。"""
+    bbox = c.get("bbox") or [0, 0, 0, 0]
+    x0, y0, x1, y1 = bbox[0], bbox[1], bbox[2], bbox[3]
+    return (max(0.0, x0 - 40.0), y0 - 6.0, x1 + 40.0, y1 + 6.0)
+
+
+async def _ask_single(service: AIService, provider, model: str, srcs: list[str], messages: list[dict], paper_id: str) -> dict[int, bool] | None:
+    """单个模型对一批单字母图的 yes/no 判定 {图位置(1 起): True/False}；临时不可用返回 None。
+
+    视觉模型既可能用数字 ``{"1":"yes"}`` 做键，也可能用字母 ``{"x":"yes"}`` 做键——
+    两者的位置都按批内候选顺序映射回图位置。
+    """
+    try:
+        res = await provider.complete(model, messages, temperature=0, max_tokens=700)
+    except LLMError as err:
+        if err.code in ("auth_failed", "no_api_key", "not_configured"):
+            raise ApiError(err.code, err.message) from err
+        return None
+    service._log_usage(TaskType.VISION, model, res.usage, messages, res.text, paper_id)
+    out: dict[int, bool] = {}
+    data = extract_json(res.text)
+    results = data.get("results") if isinstance(data, dict) else None
+    if results is None and isinstance(data, dict):
+        # 模型直接输出 {"x":"yes"}（没有 results 外壳）
+        results = data
+    if not isinstance(results, dict):
+        return out
+    letter_cursor: dict[str, int] = {}
+    for k, v in results.items():
+        yes = str(v).strip().lower() in ("yes", "true", "1", "是")
+        try:
+            idx = int(k)
+        except (TypeError, ValueError):
+            idx = 0
+        if 1 <= idx <= len(srcs):
+            out[idx] = yes
+            continue
+        # 字母键：在该批里按出现顺序映射到图位置（同一字母出现多次时顺序消费）
+        key = str(k)
+        n = letter_cursor.get(key, 0)
+        found = [i for i, s in enumerate(srcs, 1) if s == key]
+        if n < len(found):
+            out[found[n]] = yes
+            letter_cursor[key] = n + 1
+    return out
+
+
+def _merge_verdicts(replies: list[dict[int, bool] | None], count: int) -> dict[int, bool]:
+    """多个模型的 yes/no 判定合并：只有都答“是”才算变量（保守，避免误渲染冠词）。"""
+    replies = [r for r in replies if r is not None]
+    out: dict[int, bool] = {}
+    if not replies:
+        return out
+    for i in range(1, count + 1):
+        yeses = [r.get(i) is True for r in replies]
+        if all(yeses) and yeses:
+            out[i] = True
+        # 任何一个说 no，或没人答，默认不算变量
+    return out
 
 
 def enqueue(app: AppContext, paper_id: str) -> str | None:
@@ -432,7 +654,8 @@ async def _recognize(app: AppContext, ctx: JobContext, paper_id: str) -> dict:
             raise ApiError(err.code, err.message) from err  # 没有任何引擎可用：如实报错
     ready = bool(models)
     cache = _cache(app, paper_id)
-    todo = [c for c in _candidates(app, paper_id) if _needs_work(cache.get(c["key"]), ready)]
+    # 单字母变量不参与公式转写（``plausible`` 无法核对单个字母），交给 _verify_single_letters 单独视觉判定。
+    todo = [c for c in _candidates(app, paper_id) if not c.get("single_letter") and _needs_work(cache.get(c["key"]), ready)]
     ok = bad = disagreed = local_ok = 0
     if math_local.available():
         # 已有解析结果的候选不能再走本地模型，否则它会绕过视觉复核；
@@ -484,8 +707,13 @@ async def _recognize(app: AppContext, ctx: JobContext, paper_id: str) -> dict:
             bad += not tex
         _save_rows(app, rows)
         ctx.progress(min(1.0, (start + len(group)) / max(1, len(todo))), f"已处理 {start + len(group)}/{len(todo)} 个行内公式")
+    # 规则判不了的孤立单字母变量（``original input x`` 等）单独用视觉判定
+    single_ok = 0
+    if ready:
+        single_ok = await _verify_single_letters(app, ctx, paper_id, service, provider, models, cache)
     applied = _apply(app, paper_id, _candidates(app, paper_id), _cache(app, paper_id))
-    return {"recognized": ok + local_ok, "local": local_ok, "rejected": bad, "applied": applied, "models": models, "disagreed": disagreed}
+    return {"recognized": ok + local_ok, "local": local_ok, "single": single_ok,
+            "rejected": bad, "applied": applied, "models": models, "disagreed": disagreed}
 
 
 def handle(ctx: JobContext) -> dict:

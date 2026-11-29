@@ -384,13 +384,29 @@ def extract_tex_runs(text: str | None) -> list[dict]:
             occupied.append((m.start(), end))
 
     # 没有反斜杠的裸变量下标/幂也经常被 PDF 文字层直接保存进 text。
-    for m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z](?:\s*[_^]\s*(?:\{[^{}]{1,32}\}|[A-Za-z0-9+*()\-]))+)(?![A-Za-z0-9_])", value):
+    # 下标/上标内容除了 ASCII 字母数字，还可能是希腊字母（``p_θ``、``x_β``），
+    # 旧正则不支持希腊脚标，导致 ``p_θ`` 这类公式永远提取不出候选、不渲染。
+    for m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z](?:\s*[_^]\s*(?:\{[^{}]{1,32}\}|[A-Za-zα-ωΑ-Ω0-9+*()\-]))+)(?![A-Za-z0-9_])", value):
         if any(m.start() < b and m.end() > a for a, b in occupied):
             continue
         src = m.group(1)
         tex = re.sub(r"\s*([_^])\s*", r"\1", src)
         tex = normalize_tex(tex)
         if safe_tex(tex):
+            out.append({"src": src, "tex": tex})
+            occupied.append((m.start(), m.end()))
+
+    # PDF 文字层还会把下标分隔符整个丢掉，把 ``p_θ`` 存成 ``pθ``（拉丁基 + 紧跟希腊
+    # 脚标）。普通正文里拉丁字母右边不可能直接贴一个希腊字母，这种连写几乎必然是
+    # 数学（``pθ``、``x_β``、``N_τ``）。把它补成 ``p_{\theta}``，否则 ``pθ`` 永远提取
+    # 不出候选、不渲染（见 ord=37/39 的 “repurpose pθ / sample n actions from pθ”）。
+    for m in re.finditer(r"(?<![A-Za-z0-9_])([A-Za-z])([α-ωΑ-Ω])(?![A-Za-z0-9α-ωΑ-Ω])", value):
+        if any(m.start() < b and m.end() > a for a, b in occupied):
+            continue
+        base, greek = m.group(1), m.group(2)
+        tex = f"{base}_{{{GREEK.get(greek, greek)}}}"
+        src = m.group(0)
+        if tex and safe_tex(tex):
             out.append({"src": src, "tex": tex})
             occupied.append((m.start(), m.end()))
     return out
@@ -635,7 +651,37 @@ def locate_math_span(
         return None
     # 最完整胜出：跨度最长者优先；相同时按起点更早者优先（稳定）。
     candidates.sort(key=lambda s: (-(s[1] - s[0]), s[0]))
-    return candidates[0]
+    best = candidates[0]
+    # 若选中的跨度内部左花括号多于右花括号（如 ``z_{1\\ldots i``，指纹归一化把
+    # 结尾 ``}`` 当作分隔符丢了），把终点向后扩展到能闭合这些未闭合花括号的
+    # ``}`` 处，避免公式渲染成缺右括号的残缺片段 ``z_{1\\ldots i``。
+    best = _rebalance_span_braces(value, best[0], best[1])
+    return best
+
+
+def _rebalance_span_braces(value: str, start: int, end: int) -> tuple[int, int]:
+    """把公式跨度终点向后延伸到闭合内部未配平的右括号，最多到行内末尾。
+
+    只消费 ``}``（忽略其间的空白），不吞普通英文；内部花括号已经配平的跨度原样返回。
+    """
+    inner = value[start:end]
+    opens = inner.count("{") - inner.count("}")
+    if opens <= 0 or end >= len(value):
+        return (start, end)
+    probe = end
+    while probe < len(value):
+        ch = value[probe]
+        if ch == "}":
+            opens -= 1
+            probe += 1
+            if opens <= 0:
+                return (start, probe)
+        elif ch.isspace():
+            probe += 1
+        else:
+            # 出现了普通内容（不是配平用的 ``}``）：不再向后吞，防止把下一句吞进公式。
+            return (start, end)
+    return (start, end)
 
 
 def _math_text_spans(text: str, src: str) -> list[tuple[int, int]]:
@@ -672,19 +718,43 @@ def _math_text_spans(text: str, src: str) -> list[tuple[int, int]]:
                 pieces.append(r"_?\s*")
             pieces.append(re.escape(ch))
             previous = ch
-        try:
-            match = re.search("".join(pieces), text)
-        except re.error:
-            match = None
-        if match:
-            return [(match.start(), match.end())]
+        compiled = re.compile("".join(pieces))
+        out_greek: list[tuple[int, int]] = []
+        cursor = 0
+        while True:
+            match = compiled.search(text, cursor)
+            if not match:
+                break
+            a, b = match.start(), match.end()
+            out_greek.append((a, b))
+            if b <= cursor:
+                break
+            cursor = b
+        if out_greek:
+            return out_greek
     # 候选与正文可能一个用 LaTeX、一个用 Unicode（``\theta`` ↔ ``θ``、
     # ``\in`` ↔ ``∈``、下标脚本/空格差异、``−``/``-`` 等）。这种表示差异
     # 会让完整公式被静默丢弃；用等价指纹再定位一次，返回正文里的真实跨度。
     # 指纹匹配是字符级等价（去掉结构字符和空白后逐字对齐），不会把普通
     # 单词凭空扩成公式——真正常见的普通词本来就能被原样 find 命中。
-    span = _math_span_in_fingerprint(text, src)
-    return [span] if span else []
+    # 注意：同一公式可能在正文出现多次（如 ``V(s)``、``V_{\mathrm{old}}(s)``、
+    # ``N(s_{i-1})``），这里必须返回**所有**出现，否则后续 clean_math_runs
+    # 只看到“井内第一次出现”而把整条候选误删，导致它在非重叠的其它位置
+    # （如 ``where V_{\mathrm{old}}(s)``）也不渲染。
+    spans_all: list[tuple[int, int]] = []
+    cursor = 0
+    seen: set[tuple[int, int]] = set()
+    while True:
+        span = _math_span_in_fingerprint(text, src, cursor)
+        if span is None:
+            break
+        nxt = span[1]
+        if nxt <= cursor or span in seen:
+            break
+        seen.add(span)
+        spans_all.append(span)
+        cursor = nxt
+    return spans_all
 
 
 def collapse_repeated_math_text(text: str | None, runs: list[dict] | None = None) -> tuple[str, list[dict]]:
@@ -1122,12 +1192,14 @@ def _parens_balanced(tex: str) -> bool:
     return depth == 0
 
 
-def is_noise_inline_math(tex: str | None, src: str | None) -> bool:
+def is_noise_inline_math(tex: str | None, src: str | None, ai_checked: bool = False) -> bool:
     """判定一条候选是不是 PDF 文字层噪声/明显非公式——**永远不渲染**，
     即使它挂着历史视觉复核标记 ai_checked 也不能绕过。
 
     这类候选要么不安全（不配平）、要么根本不像数学（普通英文词、孤立单
     字母、纯数字、裸括号对）。它们在任何论文里都不是公式。
+    
+    注意：已通过AI审查的公式不应被视为噪声，尤其是单字母变量
     """
     t = (tex or "").strip()
     s = (src or "").strip()
@@ -1141,10 +1213,11 @@ def is_noise_inline_math(tex: str | None, src: str | None) -> bool:
     if re.fullmatch(r"[A-Za-z]+", t):
         return True
     # 孤立单字母：正文里的普通字母。
-    if len(t) == 1 and t.isalpha():
+    # 但是已通过AI审查的单字母变量应该被渲染，不视为噪声
+    if len(t) == 1 and t.isalpha() and not ai_checked:
         return True
-    # 纯数字 / 百分比 / 单纯标点。
-    if re.fullmatch(r"[0-9\s.,:%‐\-]+", t):
+    # 纯数字 / 百分比 / 单单纯标点。
+    if re.fullmatch(r"[0-9\s.,:%‐\‑]+", t):
         return True
     # 裸括号对 ``(x)``：无结构，只是对变量的括号引用。
     if re.fullmatch(r"\([A-Za-z0-9_{}^{} ]+\)", t) and not _RE_SUBSUPER.search(t):
@@ -1152,19 +1225,25 @@ def is_noise_inline_math(tex: str | None, src: str | None) -> bool:
     return False
 
 
-def is_renderable_inline_math(tex: str | None, src: str | None) -> bool:
-    """纯结构地判定一条候选是否该渲染成行内公式（不依赖 ai_checked）。
+def is_renderable_inline_math(tex: str | None, src: str | None, ai_checked: bool = False) -> bool:
+    """纯结构地判定一条候选是否该渲染成行内公式（考虑 ai_checked）。
 
-    先排除噪声，再按“数学结构信号”（下标/上标、命令、希腊字母、运算符、
+    先排除噪声，再按"数学结构信号"（下标/上标、命令、希腊字母、运算符、
     函数调用形态）决定保留。结构信号看的是 **tex**（解析/复核给出的规范
-    形式），而不是容易乱码的 src；src 只在“是不是单个散文词/噪声”的兜底
+    形式），而不是容易乱码的 src；src 只在"是不是单个散文词/噪声"的兜底
     上参考。
+
+    单个拉丁字母（如变量 x, y, z）也视为数学结构信号，应该渲染为公式。
+    ai_checked=True 表示已通过AI审查，即使单字母也应渲染。
     """
-    if is_noise_inline_math(tex, src):
+    if is_noise_inline_math(tex, src, ai_checked):
         return False
     t = (tex or "").strip()
     s = (src or "").strip()
     # —— 数学结构信号 ——
+    # 单个拉丁字母（数学变量）
+    if len(t) == 1 and t.isalpha():
+        return True
     if _RE_SUBSUPER.search(t):
         return True
     if _RE_CMD_INLINE.search(t):
@@ -1215,35 +1294,75 @@ def clean_math_runs(text: str, runs: list[dict] | None) -> list[dict]:
             # src 与正文字层存在 LaTeX↔Unicode/扫描乱码差异时（``\prod`` 被扫成
             # ``Qli``、``\mathrm{CoT}`` 顺序颠倒等），按已复核的 tex 再定位一次，
             # 让完整的视觉复核公式能进入阅读渲染，而不是被静默丢弃。
-            one = locate_math_span(text, src, tex)
-            spans = [one] if one else []
+            # 注意要返回**所有**出现位置：一条候选可能在正文出现多次（如
+            # ``V_{\mathrm{old}}(s)`` 既在分式里、又在 ``where ...`` 之后），只取
+            # 第一个会被后续重叠判断整条误删，导致它在非重叠的其它位置也不渲染。
+            spans_all: list[tuple[int, int]] = []
+            cursor = 0
+            seen: set[tuple[int, int]] = set()
+            while True:
+                one = locate_math_span(text, src, tex, cursor)
+                if one is None:
+                    break
+                nxt = one[1]
+                if nxt <= cursor or one in seen:
+                    break
+                seen.add(one)
+                spans_all.append(one)
+                cursor = nxt
+            spans = spans_all
         for hit, end in spans:
             before = text[hit - 1] if hit else ""
             after = text[end] if end < len(text) else ""
             if (src[0].isalnum() and before.isalnum()) or (src[-1].isalnum() and after.isalnum()):
                 continue
-            if len(src.strip()) == 1 and src.strip().isalpha() and _likely_plain_single_letter(text, hit, end):
+            # 孤立单字母候选（``x``/``y``/``s``…）歧义高：视觉已复核的（ai_checked）
+            # 说明整条确实是数学变量，按变量保留，交由下游 canonical 逐处渲染；
+            # 未复核的才用“正文 vs 变量”语境规则判断要不要丢掉，避免把定义语境里
+            # 的真变量（``Both x and y``、``where x``）误当正文丢弃。
+            verified = bool(run.get("ai_checked"))
+            if (not verified and len(src.strip()) == 1 and src.strip().isalpha()
+                    and _likely_plain_single_letter(text, hit, end)):
                 continue
             candidates.append((hit, -(end - hit), order, run))
     chosen: list[tuple[int, int, int, dict]] = []
     for start, _neg_len, _order, run in sorted(candidates, key=lambda x: (x[0], x[1], x[2])):
-        end = start + len(str(run.get("src") or ""))
+        # 用真正定位到的跨度长度还原 span 终点（不能按 src 字符长度算：公式的 src
+        # 往往和原文表示不同，例如 src ``pθ(x)`` 对应原文 ``p_{\theta}(x)``，跨度
+        # 要长得多；按 src 算会把内部碎片误判成“更长”而覆盖整条公式）。
+        length = -_neg_len
+        end = start + length
         conflicts = [i for i, (a, b, _o, _r) in enumerate(chosen) if start < b and end > a]
-        if not conflicts:
+        # 更完整的公式优先：一条公式（如 ``V(s_i)=\frac{...}{N(s_i)}``、``p_{\theta}(x)``、
+        # ``l_x``）必须作为一个整体保留，不能被它内部的碎片（``s_i``、``x``、``l_x``）拆散。
+        # 视觉/解析复核过碎片并不代表碎片更“正确”——它只是整条公式的一部分。span 更长的
+        # 候选（真实公式）覆盖其覆盖范围内的所有更短候选，这点与复核状态无关，否则公式
+        # 会被拆成单字母碎片、翻译保护也会把这些碎片当成独立占位符，造成译文校验失败。
+        del_list = [i for i in conflicts if length >= (chosen[i][1] - chosen[i][0])]
+        for i in sorted(del_list, reverse=True):
+            del chosen[i]
+        remaining = [i for i, (a, b, _o, _r) in enumerate(chosen) if start < b and end > a]
+        if not remaining:
             chosen.append((start, end, _order, run))
+            continue
+        # 当前候选没有比其它剩下来的冲突项更长（即它不更完整）：不能覆盖，直接丢弃。
+        # 关键场景：已复核的碎片 ``s_i`` 想覆盖更长的完整公式 ``V(s_i)=...``（未复核）。
+        # 碎片只是整条公式的一部分，即使它复核过也不能把完整公式换成它自己，否则公式
+        # 被打碎；完整公式会由视觉复核链路单独确认。只有不更短的候选才谈得上覆盖。
+        if any(length < (chosen[i][1] - chosen[i][0]) for i in remaining):
             continue
         verified = bool(run.get("ai_checked"))
         if not verified:
-            # 未复核的碎片（如 ``extract_tex_runs`` 生成的 ``\hat{A}``）不能挤掉
-            # 视觉复核过的完整公式；与已选公式重叠时丢弃。
+            # 未复核且不更完整（例如 ``extract_tex_runs`` 生成的 ``\hat{A}`` 碎片）不能挤掉
+            # 已保留的公式；与已选公式重叠时丢弃。
             continue
-        if any(chosen[i][3].get("ai_checked") for i in conflicts):
+        if any(chosen[i][3].get("ai_checked") for i in remaining):
             # 与另一条复核过的公式重叠：保留更早（start 排序在前）的那条。
             continue
-        # 视觉复核过的完整公式覆盖同一片区域里未复核的碎片。例如正文 “Aˆ = A ∪ Z”
+        # 视觉复核过的公式覆盖同一片区域里未复核的碎片。例如正文 “Aˆ = A ∪ Z”
         # 同时有完整候选 ``Aˆ = A ∪ Z`` 与 ``extract_tex_runs`` 生成的 ``\hat{A}`` 碎片，
         # 后者起点更早但不是复核结果，不能被它截断完整公式。
-        for i in sorted(conflicts, reverse=True):
+        for i in sorted(remaining, reverse=True):
             del chosen[i]
         chosen.append((start, end, _order, run))
     chosen.sort(key=lambda x: x[0])

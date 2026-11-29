@@ -18,7 +18,7 @@ export interface TextItem {
   /** 正文里还原出的行内公式：src 是正文里的文字，tex 是 LaTeX；旧版本解析的论文没有 */
   math?: Array<{ src: string; tex: string }>
   /** Stable inline nodes. Only status=verified nodes are rendered as TeX. */
-  content?: Array<{ kind: 'text' | 'math'; text: string; tex?: string; status: 'plain' | 'verified' }>
+  content?: Array<{ kind: 'text' | 'math'; text: string; tex?: string; status: 'plain' | 'verified'; start?: number; end?: number }>
 }
 
 export interface PaperText {

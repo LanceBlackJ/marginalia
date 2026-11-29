@@ -16,6 +16,9 @@ export function isSafeInlineTex(tex: string): boolean {
   // 题目编号、列表编号和图注里的“(3)”不是数学表达式。解析器有时会把
   // 这类短片段和真正公式一起写进 math_json，统一在最后一道闸门丢弃。
   if (/^[\(\[（【]?\s*\d+(?:\.\d+)?\s*[\)\]）】]?$/.test(t)) return false
+  // 单个拉丁字母在单词中不应渲染为公式（如 states 中 s、parent 中 r），但独立使用的字母变量应该渲染
+  // 仅在从更广泛的上下文无法判断时，才过滤单个字母。这里先保持渲染，避免误过滤重要变量
+  // 位置判断将在 canonical 渲染阶段处理
   return !GREEK_COMMAND_RE.test(t)
 }
 

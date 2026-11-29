@@ -602,16 +602,30 @@ export function mathRanges(text: string, runs: Array<{ src: string; tex: string 
 /** Map the backend's canonical inline nodes without re-running recognition. */
 export function canonicalMathRanges(
   text: string,
-  nodes: Array<{ kind: 'text' | 'math'; text: string; tex?: string; status: 'plain' | 'verified' }> | undefined,
+  nodes: Array<{ kind: 'text' | 'math'; text: string; tex?: string; status: 'plain' | 'verified'; start?: number; end?: number }> | undefined,
 ): Array<[number, number, string]> {
   if (!nodes?.length) return []
   const out: Array<[number, number, string]> = []
   let from = 0
   for (const node of nodes) {
     if (node.kind !== 'math' || node.status !== 'verified' || !node.tex || !node.text) continue
-    const at = text.indexOf(node.text, from)
-    if (at < 0) continue
-    const end = at + node.text.length
+    // 优先用后端给出的精确位置（可避免内容相同的单字母靠 indexOf 顺序错位，
+    // 把 ``is`` 里的 ``s`` 误当成公式）；没有位置时才退回按序查找。
+    let at: number
+    let end: number
+    if (typeof node.start === 'number' && typeof node.end === 'number') {
+      at = node.start
+      end = node.end
+      if (text.slice(at, end) !== node.text) {
+        at = text.indexOf(node.text, from)
+        if (at < 0) continue
+        end = at + node.text.length
+      }
+    } else {
+      at = text.indexOf(node.text, from)
+      if (at < 0) continue
+      end = at + node.text.length
+    }
     if (!out.some(([a, b]) => at < b && end > a)) out.push([at, end, node.tex])
     from = end
   }
