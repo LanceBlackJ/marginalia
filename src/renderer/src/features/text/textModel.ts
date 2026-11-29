@@ -347,6 +347,28 @@ function escapeRe(s: string): string {
 function findFormulaText(text: string, src: string, from: number): [number, number] | null {
   const exact = text.indexOf(src, from)
   if (exact >= 0) return [exact, exact + src.length]
+  // 省略号写法兼容：原文公式里是 LaTeX 命令（\ldots/\cdots/\dots），译文或
+  // PDF 文字层可能是排版省略号（···/…）或普通 ...，且空格有无不定。把它们当
+  // 同一类“省略号”互相匹配，空隙按空白容忍处理；直接返回原文坐标，不改变
+  // 位置映射。
+  if (/(?:\\(?:ldots|cdots|dots))|\u2026|\u00b7|\u2022|\u2219|\u22c5|\.\.\./u.test(src)) {
+    const ell = '(?:\u2026+|\u00b7+|\u2022+|\u2219+|\u22c5+|\.\.\.)'
+    const p = src.split(/(\s+)/).map((tok) => {
+      if (/\s/.test(tok)) return '\\s*'
+      return escapeRe(
+        tok
+          .replace(/\\(?:ldots|cdots|dots)/g, '\u0001')
+          .replace(/\u2026+|\u00b7+|\u2022+|\u2219+|\u22c5+/g, '\u0001')
+          .replace(/\.\.\./g, '\u0001'),
+      ).replace(/\u0001/g, ell)
+    }).join('')
+    if (p) {
+      const re = new RegExp(p, 'g')
+      re.lastIndex = from
+      const em = re.exec(text)
+      if (em) return [em.index, em.index + em[0].length]
+    }
+  }
   // 翻译模型或 PDF 文字层可能只在公式符号之间补了空格（a_{t} → a _{t}）。
   // 只对含数学结构的片段放宽为空白，普通词不会被这种规则吞掉。
   if (!/[\\_{}^=+\-*/()[\]·∙⋅×±≤≥≠≈∈∉≡−–]/.test(src) || src.length > 180) return null
@@ -597,6 +619,48 @@ export function mathRanges(text: string, runs: Array<{ src: string; tex: string 
   }
   out.sort((a, b) => a[0] - b[0])
   return out
+}
+
+/** 判断 $X$ 内部是不是“高置信数学内容”：含数学结构符号（下标/花括号/
+ * LaTeX 命令/运算符），或者是孤立单字母 / 希腊字母。翻译模型会把公式连同
+ * `$…$` 定界符写回译文，而这些符号未必在正文里被识别成公式节点（比如
+ * ``where $r$ is the reward`` 里的 ``r``）。只要内容本身像公式就剥掉定界符，
+ * 避免正文出现多余的 ``$``、复制时叠成 ``$$…$$``。价格（``$10.99``）、
+ * 纯数字串、普通单词都不会被误判。
+ */
+export function looksLikeMath(value: string): boolean {
+  const v = value.replace(/\s+/g, '')
+  if (!v) return false
+  // 数学结构符号：下标记号、花括号、LaTeX 命令
+  if (/[_{}\\]/.test(v)) return true
+  // 数学运算符与关系符（排除普通句点/逗号，价格中的 . 不在其中）
+  if (/[+\-=·×∙⋅±≤≥≠≈]/.test(v)) return true
+  // 孤立单字母变量（小写 / 大写）或希腊字母：闭合 $X$ 几乎总是变量而非普通文字
+  if (/^[A-Za-z]$/u.test(v)) return true
+  if (/^[α-ωΑ-Ω]$/u.test(v)) return true
+  return false
+}
+
+/**
+ * 剥掉正文/译文里残留的行内公式定界符 ``$…$``（含 ``$$…$$``）。
+ * 翻译模型偶尔把公式连同 ``$…$`` �定界符一起写回译文（如 `` $p_{\theta}$ ``），
+ * 而同一公式又被识别成行内公式节点。保留这些 ``$`` 会让译文里出现多余的
+ * 美元符、且复制时叠成 ``$$…$$``。这里两种情况都剥：① 内部命中已识别公式；
+ * ② 内容是高置信数学（符号或孤立变量字母）。货币（``$10.99``）、普通词不碰。
+ */
+export function stripDollarDelimiters(text: string, mathKeys?: Iterable<string>): string {
+  if (!text) return text
+  const strip = (v: string) => v.replace(/\s+/g, '')
+  const keys = new Set<string>()
+  for (const k of mathKeys ?? []) {
+    const c = strip(k)
+    if (c) keys.add(c)
+  }
+  const stripIf = (m: string, inner: string): string =>
+    keys.has(strip(inner)) || looksLikeMath(inner) ? inner : m
+  return text
+    .replace(/\$\$([^$\n]+)\$\$/g, stripIf)
+    .replace(/\$([^$\n]+)\$/g, stripIf)
 }
 
 /** Map the backend's canonical inline nodes without re-running recognition. */

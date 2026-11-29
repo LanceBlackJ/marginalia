@@ -25,7 +25,7 @@ import { useTextStore, type EquationInfo } from './textStore'
 import { usePrefs } from '@/stores/prefsStore'
 import { muteSync, syncMuted } from '@/features/reader/splitSync'
 import { buildRegions, regionForOrd } from '@/features/reader/regions'
-import { applyBold, applyItalic, applyMath, applyTerms, termRegExp, blockText, boldRanges, canonicalMathRanges, mathRanges, translatedMathRanges, buildDoc, findPassageByBBox, pageAtLine, secKey, segmentsFor, stripTaggedFormat, type AnnMark, type Block, type Seg, type TextView } from './textModel'
+import { applyBold, applyItalic, applyMath, applyTerms, termRegExp, blockText, boldRanges, canonicalMathRanges, mathRanges, translatedMathRanges, stripDollarDelimiters, buildDoc, findPassageByBBox, pageAtLine, secKey, segmentsFor, stripTaggedFormat, type AnnMark, type Block, type Seg, type TextView } from './textModel'
 import { buildVocab, cleanDisplay, parseCaption, parseCaptionZh, splitBulletText, splitCitations, splitTag, stripBroken, tidyTranslation, type Vocab } from './textClean'
 import { FrontBlock } from './FrontBlock'
 import { activeSectionOnScroll } from '@/features/reader/outlinePos'
@@ -413,7 +413,17 @@ function renderSegs(segs: Seg[], vocab: Vocab | null, refs: ParaRefs | null = nu
 }
 
 function renderSeg(s: Seg, i: number, vocab: Vocab | null, refs: ParaRefs | null): ReactElement {
-  if (s.tex && isSafeInlineTex(s.tex)) return <ClickTex key={i} tex={s.tex} />
+  if (s.tex && isSafeInlineTex(s.tex)) {
+    // 行内公式与相邻中文/英文之间留一个真实空格（不只是 CSS margin），
+    // 保证译文里公式前后有清晰间隔，不依赖浏览器内联块 margin 的表现。
+    return (
+      <span key={i}>
+        {' '}
+        <ClickTex tex={s.tex} />
+        {' '}
+      </span>
+    )
+  }
   // Do not run a second, heuristic formula recognizer here. The backend's
   // canonical content is the authority; speculative splitting at render time
   // was the source of raw/partial TeX and source/translation mismatches.
@@ -923,6 +933,12 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
     if (parts.length === 1 && parts[0].content) return canonicalMathRanges(text, parts[0].content)
     return mathRanges(text, trustedMathRuns)
   }, [text, parts, trustedMathRuns])
+  // 源文视图也只对落在真实公式区间内的斜体保留斜体样式；PDF 里的普通
+  // 斜体强调词（如 "(1) Generality" 的 "Generality"）不应看起来像公式。
+  const italFiltered = useMemo(
+    () => maths.length === 0 ? [] : ital.filter(([a, b]) => maths.some(([ma, mb]) => a < mb && b > ma)),
+    [ital, maths]
+  )
   const cls = [
     'pd-tp',
     isCaption ? 'pd-tp--caption' : '',
@@ -936,7 +952,11 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
     .filter(Boolean)
     .join(' ')
   const trTagged = tr === undefined ? null : stripTaggedFormat(normalizeInlineText(tidyTranslation(stripBroken(tr))))
-  const trText = trTagged?.text
+  // 译文里偶尔残留行内公式的 $…$ 定界符（翻译模型把公式连同定界符写回）。
+  // 剥掉已被识别公式的定界符，避免译文显示多余 $、复制叠成 $$…$$。
+  const trText = trTagged
+    ? stripDollarDelimiters(trTagged.text, (trustedMathRuns ?? []).map((r) => r.src))
+    : undefined
   const lineClass = text.includes('\n') ? ' pd-tp-p--lines' : ''
   const trLineClass = trText?.includes('\n') ? ' pd-tp-p--lines' : ''
   // 中文段落不做浏览器的字间拉伸；否则组合参考文献换行时会出现
@@ -945,9 +965,17 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
   const trCjkClass = trText && /[\u3400-\u9fff]/u.test(trText) ? ' pd-tp-p--cjk' : ''
   // 译文和原文一样渲染：行内公式、原文加粗里保留下来的词、引用角标的悬浮卡片、链接和搜索命中；图注拆成“编号 + 加粗标题句”。
   const trCap = trText !== undefined && vocab && isCaption ? parseCaptionZh(trText) : null
-  const trBold = trTagged ? [...trTagged.bold, ...boldRanges(trText ?? '', parts.flatMap((p) => p.bold ?? []))] : []
-  const trItalic = trTagged ? [...trTagged.italic, ...boldRanges(trText ?? '', parts.flatMap((p) => p.italic ?? []))] : []
   const trMaths = trText === undefined ? [] : translatedMathRanges(text, trText, trustedMathRuns)
+  // PDF 里的斜体既可能是真公式（要渲染成公式样式），也可能是普通强调词
+  // （如 self-generated / self-consistency这类被排成斜体的普通中文短语）。
+  // 译文视图里只对落在真实公式区间内的斜体保留斜体样式，其余普通强调一律
+  // 按正文显示，避免“非公式却像公式”被误读（用户反馈的 (1)/(2) 标序号处）。
+  const intersectWithMath = (ranges: Array<[number, number]>): Array<[number, number]> =>
+    ranges.filter(([a, b]) => trMaths.some(([ma, mb]) => a < mb && b > ma))
+  const trBold = trTagged ? [...trTagged.bold, ...boldRanges(trText ?? '', parts.flatMap((p) => p.bold ?? []))] : []
+  const trItalic = (!trTagged || trText === undefined)
+    ? []
+    : [...intersectWithMath(trTagged.italic), ...intersectWithMath(boldRanges(trText, parts.flatMap((p) => p.italic ?? [])))]
   const renderApprovedText = (value: string, translated = false): ReactNode => {
     const ranges = translated ? translatedMathRanges(text, value, trustedMathRuns) : mathRanges(value, trustedMathRuns)
     return renderSegs(applyMath(segmentsFor(value, [], ''), ranges), vocab, translated ? trRefs : refs)
@@ -1033,7 +1061,7 @@ const PassageView = memo(function PassageView({ parts, view, tr, marks, query, h
                 ))}
               </>
             ) : (
-              <p className={`pd-tp-p${lineClass}${cjkClass}`}>{renderSegs(applyTerms(applyMath(applyItalic(applyBold(segmentsFor(text, marks, query), bold), ital), maths), glossTerms ?? []), vocab, refs)}</p>
+              <p className={`pd-tp-p${lineClass}${cjkClass}`}>{renderSegs(applyTerms(applyMath(applyItalic(applyBold(segmentsFor(text, marks, query), bold), italFiltered), maths), glossTerms ?? []), vocab, refs)}</p>
             ))}
           {showTr &&
             trText !== undefined &&

@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import re
 import unicodedata
+from typing import Iterable
 
 GREEK = {
     "α": "\\alpha", "β": "\\beta", "γ": "\\gamma", "δ": "\\delta", "ε": "\\epsilon", "ϵ": "\\epsilon", "ζ": "\\zeta", "η": "\\eta",
@@ -118,6 +119,56 @@ def normalize_tex(tex: str | None, bar_variables: set[str] | None = None) -> str
     t = _restore_bar_denominators(t, bar_variables or set())
     t = re.sub(r"\s+", " ", t)
     return t
+
+
+_DOLLAR_DELIM_RE = re.compile(r"\$([^$\n]+)\$")
+
+
+def _math_key(s: str) -> str:
+    """把一段公式文字压成可比较的键：去掉所有空白（含 LaTeX 花括号内部换行）。"""
+    return re.sub(r"\s+", "", s or "")
+
+
+def _looks_like_math(s: str) -> bool:
+    """判断 $X$ 内部是否“高置信数学内容”：含数学结构符号（下标 / 花括号 /
+    LaTeX 命令 / 运算符），或是孤立单字母 / 希腊字母。翻译模型把公式连同
+    ``$…$`` 定界符写回文本时，这些符号未必被识别成阅读器的数学节点（比如
+    ``where $r$ is the reward`` 里的 ``r``）。只要内容本身像公式就剥掉定界符，
+    避免正文出现多余的 ``$``、复制时叠成 ``$$…$$``。价格（``$10.99``）、
+    纯数字、普通单词不会被误判。"""
+    v = re.sub(r"\s+", "", str(s or ""))
+    if not v:
+        return False
+    if re.search(r"[_\\{}]", v):
+        return True
+    if re.search(r"[+\-=·×∙⋅±≤≥≠≈]", v):
+        return True
+    if re.fullmatch(r"[A-Za-z]", v):
+        return True
+    if re.fullmatch(r"[α-ωΑ-Ω]", v):
+        return True
+    return False
+
+
+def strip_dollar_delimiters(text: str, math_keys: set[str] | Iterable[str] = ()) -> str:
+    """剥掉正文里残留的行内公式定界符 ``$…$``。
+
+    某些解析/翻译流程会把公式连同 ``$…$`` 定界符一起写进段落文本
+    （如 ``repurpose $p_{\\theta}$ into …``），而同一公式往往又被识别成阅读器
+    的数学节点。保留这些 ``$`` 会让正文出现多余的美元符，复制时还可能叠成
+    ``$$…$$``。这里两种情况都剥：① 内部命中已识别公式；② 内容是高置信数学
+    （数学符号或孤立变量字母）。货币价格（``$10.99``）、普通符号和字�?乱码
+    （不被识别成公式）原样保留，不会被误伤。
+    """
+    keys: set[str] = {_math_key(k) for k in (math_keys or ()) if _math_key(k)}
+
+    def _repl(m: re.Match[str]) -> str:
+        inner_raw = m.group(1)
+        if _math_key(inner_raw) in keys or _looks_like_math(inner_raw):
+            return inner_raw
+        return m.group(0)
+
+    return _DOLLAR_DELIM_RE.sub(_repl, text)
 
 
 def normalize_math_text(text: str | None, bar_variables: set[str] | None = None) -> str:

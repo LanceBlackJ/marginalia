@@ -30,6 +30,25 @@ describe('复制公式得到 LaTeX 源码', () => {
     expect(latexFromRange(r)).toBe('Here $N$ nodes and $v_i\in\mathcal{V}$ denotes it.')
   })
 
+  it('多个行内公式夹在英文词间：公式不粘连、英文单词不被切碎', () => {
+    // 模拟真实阅读场景：单字母变量 s、w、p、r 夹在 "is"/"a"/"of" 等词里
+    const root = mount(
+      `<p id="p">where <span>${tex('N(s)')}</span> is the number of visits to a node <span>${tex('s')}</span>, <span>${tex('V(s)')}</span> is the value function, and <span>${tex('w')}</span> is the exploration weight.</p>`
+    )
+    const r = document.createRange()
+    r.selectNodeContents(root.querySelector('#p')!)
+    expect(latexFromRange(r)).toBe(
+      'where $N(s)$ is the number of visits to a node $s$, $V(s)$ is the value function, and $w$ is the exploration weight.'
+    )
+  })
+
+  it('多个行内公式不被错乱拼接（每个公式独立成 $…$）', () => {
+    const root = mount(`<p id="p">a <span>${tex('x')}</span> b <span>${tex('y')}</span> c</p>`)
+    const r = document.createRange()
+    r.selectNodeContents(root.querySelector('#p')!)
+    expect(latexFromRange(r)).toBe('a $x$ b $y$ c')
+  })
+
   it('选区只落在公式的一部分里：按整个公式处理', () => {
     const root = mount(`<p>x <span id="f">${tex('\sigma(G)')}</span> y</p>`)
     const inner = root.querySelector('.katex-html')!.firstElementChild!

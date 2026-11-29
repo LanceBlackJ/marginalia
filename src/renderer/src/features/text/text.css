@@ -203,12 +203,17 @@
   text-align: justify;
   text-justify: inter-word;
 }
-/* 中文译文含作者-年份引用时也要两端对齐；用 inter-ideograph 让 CJK 字符
-   在字格间均匀对齐（与英文按词拉伸不同），不会像 inter-character 那样把
-   英文/数字逐个字母拆开造成巨大字距。引用仍可在空格处自然断行。 */
-:root[data-justify='true'] .pd-tp-p--cjk {
+/* 中文译文含作者-年份引用时也要两端对齐。中文段落实际生效的必须是中文字格
+   间均匀拉伸，而不是英文按词拉伸（inter-word）——纯中文行没有空格，
+   inter-word 没有可拉伸断点，会整行不拉满、右缘参差。这里与上一条英文
+   规则用相同（足够高的）特异性并放在其后，保证中文段落里字的拉伸覆盖
+   inter-word；末行保持左对齐，避免单行被拉出大空隙。
+   用 inter-character（Chromium 保证支持；旧草案的 inter-ideograph 已被
+   移除并回退成 auto，中文等于不拉伸，正是“整段没拉满”的根因）。 */
+:root[data-justify='true'] .pd-tp:not(.pd-tp--caption):not(.pd-tp--table):not(.pd-tp--figtext):not(.pd-tp--aside):not(.pd-tp--footnote) .pd-tp-p--cjk {
   text-align: justify;
-  text-justify: inter-ideograph;
+  text-justify: inter-character;
+  text-align-last: left;
 }
   :root[data-indent='true'] .pd-tp:not(.pd-tp--caption):not(.pd-tp--table):not(.pd-tp--ref):not(.pd-tp--figtext):not(.pd-tp--aside):not(.pd-tp--footnote) .pd-tp-p {
   text-indent: 2em;
@@ -707,6 +712,9 @@
   white-space: nowrap;
   /* KaTeX 自带下标已经会下沉；再用 -0.12em 会让整段公式明显低于基线。 */
   vertical-align: -0.04em;
+  /* 行内公式与中文/英文之间留一点点自然空格，避免贴着相邻字符；
+     用小值，避免影响两端对齐的断行。 */
+  margin-inline: 0.12em;
   cursor: zoom-in;
 }
 .pd-tp-imath-click:hover {

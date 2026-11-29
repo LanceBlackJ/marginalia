@@ -60,10 +60,10 @@ def passage_dict(row: sqlite3.Row, *, with_text: bool = True, bar_variables: set
         raw_text = inline_math.normalize_math_text(row["text"], bar_variables)
         raw_math = loads(row["math_json"], []) if "math_json" in row.keys() and row["math_json"] else []
         raw_text, canonical_math = inline_math.collapse_repeated_math_text(raw_text, raw_math)
+        d["math"] = _math_of(row, bar_variables, raw_text, canonical_math)
         d["text"] = clean_caption_text(raw_text) if row["kind"] == "caption" else raw_text
         d["bold"] = _bold_of(row)
         d["italic"] = _bold_of(row, "italic_json")
-        d["math"] = _math_of(row, bar_variables, raw_text, canonical_math)
         # This is the single canonical inline representation consumed by new
         # clients.  Keep the legacy text/math fields for old renderer builds.
         d["content"] = canonical_passage(d["text"], d["math"])["nodes"]
@@ -222,7 +222,8 @@ def page_passages(app: AppContext, paper_id: str, page: int) -> dict:
         item = passage_dict(r, bar_variables=bar_variables)
         if r["ord"] in bad_eq_ords:
             item["kind"] = "figure_text"
-        item["text"] = texts[r["ord"]]
+        display = texts[r["ord"]]
+        item["text"] = _strip_math_delims(display, item.get("content") or [])
         item["content"] = canonical_passage(item["text"], item.get("math", []))["nodes"]
         items.append(item)
     return {"page": page, "width": info["width"], "height": info["height"], "items": items}
@@ -235,11 +236,14 @@ def full_text(app: AppContext, paper_id: str) -> dict:
         rows = conn.execute(PASSAGE_SQL + " WHERE p.paper_id = ? ORDER BY p.ord", (paper_id,)).fetchall()
     texts, bar_variables = _display_texts(app, paper_id, list(rows))
     _bad_eq_ids, bad_eq_ords = legacy_non_formula_equations(app, paper_id)
-    items = [
-        {"ord": r["ord"], "page": r["page"], "kind": "figure_text" if r["ord"] in bad_eq_ords else r["kind"], "section_title": r["section_title"], "section_id": _sec_id(r), "source": r["source"], "text": texts[r["ord"]],
-         "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]], "bold": _bold_of(r), "italic": _bold_of(r, "italic_json"), "math": _math_of(r, bar_variables), "content": canonical_passage(texts[r["ord"]], _math_of(r, bar_variables))["nodes"]}
-        for r in rows
-    ]
+    items = []
+    for r in rows:
+        content = canonical_passage(texts[r["ord"]], _math_of(r, bar_variables))["nodes"]
+        items.append(
+            {"ord": r["ord"], "page": r["page"], "kind": "figure_text" if r["ord"] in bad_eq_ords else r["kind"], "section_title": r["section_title"], "section_id": _sec_id(r), "source": r["source"],
+             "text": _strip_math_delims(texts[r["ord"]], content),
+             "bbox": [r["x0"], r["y0"], r["x1"], r["y1"]], "bold": _bold_of(r), "italic": _bold_of(r, "italic_json"), "math": _math_of(r, bar_variables), "content": canonical_passage(_strip_math_delims(texts[r["ord"]], content), _math_of(r, bar_variables))["nodes"]}
+        )
     return {"count": len(items), "chars": sum(len(i["text"]) for i in items), "items": items, "revision": revision(app, paper_id)}
 
 
@@ -256,6 +260,19 @@ def revision(app: AppContext, paper_id: str) -> str:
     return h.hexdigest()[:12]
 
 
+def _strip_math_delims(display: str, content: list[dict]) -> str:
+    """剥掉正文里残余的行内公式定界符 ``$…$``。
+
+    旧解析/AI 流程偶尔把公式连同 ``$…$`` 定界符写进段落文本（如
+    ``repurpose $p_{\\theta}$ into …``），同一公式又被识别成 content 数学节点。
+    用这些已识别公式的原文做匹配键，剥掉定界符：正文不再出现多余的 ``$``、
+    复制时不会叠成 ``$$…$$``；货币价格、普通符号和字体乱码（不被识别成公式）
+    原样保留。
+    """
+    math_keys = {re.sub(r"\s+", "", str(n.get("text") or "")) for n in content if n.get("kind") == "math"}
+    return inline_math.strip_dollar_delimiters(display, math_keys=math_keys)
+
+
 def get_passage(app: AppContext, paper_id: str, ord_: int) -> dict:
     with app.db.session() as conn:
         _ensure_paper(conn, paper_id)
@@ -264,7 +281,10 @@ def get_passage(app: AppContext, paper_id: str, ord_: int) -> dict:
         raise ApiError("not_found", "段落不存在", 404)
     texts, bar_variables = _display_texts(app, paper_id, [row])
     item = passage_dict(row, bar_variables=bar_variables)
-    item["text"] = texts[ord_]
+    # _display_texts 重新生成了展示文本（含脚注/图注清理），剥掉包裹已识别公式
+    # 的冗余 $…$ 定界符：正文不出现多余的 $、复制不叠成 $$…$$。
+    display = texts[ord_]
+    item["text"] = _strip_math_delims(display, item.get("content") or [])
     item["content"] = canonical_passage(item["text"], item.get("math", []))["nodes"]
     return item
 

@@ -14,6 +14,11 @@
   white-space: normal;
   text-align: left;
   overflow-wrap: anywhere;
+  /* 中文段落用 inter-character 拉伸时，引用里的空格也会被拉得特别长。
+     在引用元素上覆盖为 inter-word（只按词/空格拉伸），让长引用
+     能在空格、分号处正常拆行，而不是把引用整体撑成一坨不可拆的块。 */
+  text-justify: inter-word;
+  word-break: break-word;
 }
 .pd-ref--sup {
   font-size: 0.72em;

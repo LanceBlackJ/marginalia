@@ -167,6 +167,17 @@ _DETERMINERS = frozenset({
     "either", "neither", "some", "any", "no", "all", "many", "much", "few",
     "several", "other", "another", "such", "which", "what", "its", "our", "their",
 })
+# “名词引出变量”的强信号词：``original input x`` / ``a state s`` / ``action a`` /
+# ``observation o`` 这类“专有名词+孤立单字母”是论文里引入/命名变量的最常见句式。
+# 紧跟这类名词的孤立字母即便后接逗号（如 ``… original input x, action sequence …``）
+# 也几乎总是变量；冠词、普通正文不会这样命名变量，因此这条规则即使后接逗号也
+# 认定是变量，避免 ``input x`` 被 ``_DEF_PREFIX`` 漏判而丢成纯文本。
+_VARIABLE_NOUNS = frozenset({
+    "input", "state", "action", "observation", "number", "node", "sequence",
+    "token", "parameter", "variable", "feature", "label", "position", "dimension",
+    "index", "vector", "matrix", "component", "term", "step", "weight", "score",
+    "embedding", "sentence", "word", "name", "id", "rate", "threshold",
+})
 
 
 def _auto_complete_variable(text: str, a: int, b: int) -> bool:
@@ -181,6 +192,12 @@ def _auto_complete_variable(text: str, a: int, b: int) -> bool:
     letter = text[a:b].strip()
     if len(letter) != 1 or not letter.isalpha():
         return False
+    # “名词引出变量”：紧接 _VARIABLE_NOUNS 专有名词的孤立单字母（即使后接逗号）
+    # 认定为变量。这是论文里引入/命名变量的最常见句式（``original input x`` /
+    # ``each node v``），且该字母不是限定词，所以安全。
+    m_left_word = re.search(r"([A-Za-z]{2,})\s*$", text[:a])
+    if m_left_word and m_left_word.group(1).lower() in _VARIABLE_NOUNS and letter.lower() not in _DETERMINERS:
+        return True
     left = next((c for c in reversed(text[:a]) if not c.isspace()), "")
     right = next((c for c in text[b:] if not c.isspace()), "")
     # 连字符序列里的字母（``Section II-I-B``、``a-b-c`` 章节号/复合编号）是

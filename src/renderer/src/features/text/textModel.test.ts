@@ -20,6 +20,7 @@ import {
   pageAtLine,
   segmentsFor,
   stepTextSize,
+  stripDollarDelimiters,
   stripTaggedFormat
 } from './textModel'
 
@@ -178,6 +179,46 @@ describe('translatedMathRanges', () => {
       { src: 'Y = {y(0)r , . . . , y(rM)}', tex: 'Y=\\{y_{r}^{(0)}, . . . , y_{r}^{(M)}\\}' },
     ])
     expect(ranges).toEqual([[2, target.length - 1, 'Y=\\{y_{r}^{(0)}, . . . , y_{r}^{(M)}\\}']])
+  })
+
+  it('matches ellipsis written with different symbols in the translation', () => {
+    const source = 'where each node s = [x, z_{1\\ldots i}] represents a state'
+    const target = '其中每个节点 s = [x, z_{1···i}] 代表一个状态'
+    const ranges = translatedMathRanges(source, target, [
+      { src: 's = [x, z_{1\\ldots i}]', tex: 's=[x,z_{1\\ldots i}]' },
+    ])
+    expect(ranges.map(([a, b, t]) => target.slice(a, b) + '=>' + t)).toEqual([
+      's = [x, z_{1···i}]=>s=[x,z_{1\\ldots i}]',
+    ])
+  })
+
+  it('matches ellipsis commands against literal dots in the translation', () => {
+    const source = 'thought z_i ~ p_\\theta(x, z_{1\\ldots i-1})'
+    const target = '思维 z_i ~ p_\\theta(x, z_{1...i-1})'
+    const ranges = translatedMathRanges(source, target, [
+      { src: 'z_i ~ p_\\theta(x, z_{1\\ldots i-1})', tex: 'z_i \\sim p_\\theta(x,z_{1\\ldots i-1})' },
+    ])
+    expect(ranges.map(([a, b, t]) => target.slice(a, b) + '=>' + t)).toEqual([
+      'z_i ~ p_\\theta(x, z_{1...i-1})=>z_i \\sim p_\\theta(x,z_{1\\ldots i-1})',
+    ])
+  })
+
+  it('strips $…$/$$…$$ delimiters around recognized formulas but keeps prices', () => {
+    const text = '受ToT启发，我们将 $p_{\\theta}$ 重新改造为价值函数，价格 $10.99 不受影响。'
+    expect(stripDollarDelimiters(text, ['p_{\\theta}'])).toBe('受ToT启发，我们将 p_{\\theta} 重新改造为价值函数，价格 $10.99 不受影响。')
+    const double = '我们将 $$p_{\\theta}$$ 改造为函数'
+    expect(stripDollarDelimiters(double, ['p_{\\theta}'])).toBe('我们将 p_{\\theta} 改造为函数')
+    // 不认识的公式内容（价格/普通词）不剥
+    expect(stripDollarDelimiters('价格 $10.99 与 $d \\cdot s', ['p_{\\theta}'])).toBe('价格 $10.99 与 $d \\cdot s')
+  })
+
+  it('strips delimiters around isolated variables even when not recognized as math runs', () => {
+    // where $r$ is the reward：r 未被识别为公式节点，但内容像数学（孤立字母），应剥
+    expect(stripDollarDelimiters('where $r$ is the reward', [])).toBe('where r is the reward')
+    expect(stripDollarDelimiters('θ $θ$ 的比较', [])).toBe('θ θ 的比较')
+    expect(stripDollarDelimiters('$N!(N-K)!$', [])).toBe('N!(N-K)!')
+    // 希腊字母大写也剥
+    expect(stripDollarDelimiters('$\\Gamma$ 值', [])).toBe('\\Gamma 值')
   })
 
   it('hides legacy bracketed style markers and restores protected hard breaks', () => {
