@@ -19,7 +19,6 @@ from ..llmjson import extract_json, repair_truncated_json
 from ..parsing import inline_math
 from ..parsing.render import render_clip
 from ..util import ApiError, dumps, loads, utcnow
-from . import citeguard, formatguard, usage as usage_log
 from .fulltranslate import translation_usable
 from .providers import LLMError, image_part
 from .router import TaskType, choose_model

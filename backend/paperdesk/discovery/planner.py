@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from ..ai.providers import LLMError
 from ..context import AppContext
 from ..llmjson import ask_json, llm_available
-from .ranking import STOP, query_terms
+from .ranking import query_terms
 
 PLAN_SYSTEM = (
     "你是学术检索规划器。用户用自然语言（中文或英文）描述想研究的问题、方法或领域。请只输出一个 JSON 对象：\n"
@@ -66,7 +66,7 @@ async def make_plan(app: AppContext, query: str, mode: str, use_ai: bool = True)
             app, system=PLAN_SYSTEM, user=f"检索模式：{mode}\n用户的描述：{query}", task_type="discovery_plan", tier="fast",
             max_tokens=600, summary="发送了检索描述用于生成检索词（不含论文内容）",
         )
-    except LLMError as exc:
+    except LLMError:
         plan.notes.append("AI 检索规划失败，已回退为规则检索词。")
         return plan
     if not isinstance(data, dict):

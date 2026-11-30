@@ -289,9 +289,9 @@ def delete_paper(app: AppContext, paper_id: str) -> dict:
     except sqlite3.OperationalError as exc:
         if "locked" in str(exc).lower():
             raise ApiError("delete_failed", "删除失败：数据库正忙，请稍等几秒再试。", 409) from exc
-        raise ApiError("delete_failed", f"删除失败：数据库出错，论文没有被改动，请重试。", 500) from exc
+        raise ApiError("delete_failed", "删除失败：数据库出错，论文没有被改动，请重试。", 500) from exc
     except sqlite3.Error as exc:
-        raise ApiError("delete_failed", f"删除失败：数据库出错，论文没有被改动，请重试。", 500) from exc
+        raise ApiError("delete_failed", "删除失败：数据库出错，论文没有被改动，请重试。", 500) from exc
     warnings = purge_paper_files(app, ids)
     return {"ok": True, "deleted_supplements": len(children), "warnings": warnings}
 

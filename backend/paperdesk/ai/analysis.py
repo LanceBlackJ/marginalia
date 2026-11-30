@@ -11,7 +11,7 @@ from . import evidence, prompts, retrieval
 from .providers import LLMError
 from .router import TaskType, choose_model
 from .service import AIService
-from .settings import context_scale, is_configured, load_settings
+from .settings import context_scale, is_configured
 
 ASPECTS_EN = {
     "background": ["background", "introduction", "problem", "important", "recent", "widely"],

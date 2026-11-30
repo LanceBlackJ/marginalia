@@ -177,7 +177,6 @@ def _rebind_cached_equation_regions(old: list[dict], new: list[dict], caches: di
     if not cached_rows:
         return
     old_by_id = {r["id"]: r for r in old}
-    new_by_id = {r["id"]: r for r in new}
     cached_ids = {r["equation_id"] for r in cached_rows}
     cached_targets: set[int] = set()
 

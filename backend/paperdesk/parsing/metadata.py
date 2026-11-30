@@ -110,9 +110,6 @@ def _pair_up(words: list[str]) -> list[str] | None:
     if len(words) < 4:
         return None
 
-    def initial(token: str) -> bool:
-        return bool(re.fullmatch(r"[A-ZÀ-Þ]\.?", token))
-
     # PDF 文字层有时会把 ``H.``/``V.`` 的点作为独立字形。用去掉末尾点
     # 后的单个拉丁大写字母判断，覆盖 ``Ed H. Chi`` 这类作者写法。
     def initial(token: str) -> bool:

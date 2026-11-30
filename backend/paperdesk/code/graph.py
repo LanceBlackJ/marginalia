@@ -158,7 +158,7 @@ class Resolver:
         return self.by_global_name(last, path)
 
     def _resolve_py(self, fa: FileAnalysis, path: str, caller: SymbolInfo, parts: list[str]) -> tuple[SymRef | None, str] | None:
-        head, last = parts[0], parts[-1]
+        head = parts[0]
         if head in ("self", "cls") and len(parts) == 2:
             cls = caller.parent if caller.kind in ("method", "function") else caller.qualname
             if cls:

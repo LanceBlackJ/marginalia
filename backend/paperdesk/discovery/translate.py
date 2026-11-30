@@ -5,11 +5,9 @@
 """
 from __future__ import annotations
 
-import hashlib
 import logging
 import json
 import re
-import threading
 
 from ..ai import textcache
 from ..context import AppContext

@@ -13,8 +13,7 @@ from datetime import datetime
 
 from ..ai import cards as cards_mod
 from ..context import AppContext
-from ..library.citations import supplement_child_ids
-from ..util import ApiError, loads
+from ..util import ApiError
 from . import store
 
 KIND_LABELS = {"method": "方法", "finding": "结论", "concept": "概念", "formula": "公式", "limitation": "局限", "other": "其它"}

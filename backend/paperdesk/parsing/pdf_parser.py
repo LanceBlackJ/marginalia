@@ -4075,7 +4075,6 @@ def _assemble(doc, pages: list[_Page], blocks: list[Block], body: float, meta_ra
         if b.run_in and not b.heading_hint:
             b.level = min(4, max(max_level, 1) + 1) if heading_blocks else 2
 
-    n_headings = len(heading_blocks) + sum(1 for b in blocks if b.run_in and id(b) not in front_ids)
     use_toc = len(heading_blocks) < 3 and len(toc) >= 3
 
     sections: list[ParsedSection] = []
@@ -4107,7 +4106,6 @@ def _assemble(doc, pages: list[_Page], blocks: list[Block], body: float, meta_ra
 
     def add_passage(kind: str, text: str, b: Block, section: int | None) -> int:
         bbox = _to_display(page_by_no[b.page].rot, (b.x0, b.y0, b.x1, b.y1))
-        first_ord = len(passages)
         runs = bold_runs(b) if kind in ("paragraph", "caption", "footnote") else []
         itl = bold_runs(b, "italic") if kind in ("paragraph", "caption", "footnote") else []
         maths = math_runs(b, page_by_no[b.page].spans) if kind in ("paragraph", "caption", "footnote") else []

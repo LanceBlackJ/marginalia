@@ -53,6 +53,3 @@ def normalize_doi(value: str | None) -> str | None:
         return None
     return m.group(0).rstrip(".,;:)]>").lower()
 
-
-def clamp(value: float, lo: float, hi: float) -> float:
-    return max(lo, min(hi, value))

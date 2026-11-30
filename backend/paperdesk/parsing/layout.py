@@ -488,8 +488,6 @@ def _gutter(spans: list[Span], page_h: float | None, reach: float, min_side: flo
     for d in cov[:nbins]:
         run += d
         cover.append(run)
-    ordered = sorted(cover)
-    peak = ordered[int(0.9 * (len(ordered) - 1))] if ordered else 0
     thresh = max(2.0, 0.12 * max(cover) if cover else 2.0)
     if max(cover, default=0) < 6:
         return None
@@ -1439,9 +1437,7 @@ def detect_side_band(spans: list[Span], page_h: float | None = None) -> tuple[fl
     while x <= left + 0.4 * span_w:
         ivs = sorted((s.y0, s.y1) for s in use if s.x0 < x < s.x1)
         # 穿过这条竖线的文字把纵向分成若干段空档：取最长且上下都被文字夹住的那一段
-        edges = [top] + [v for iv in ivs for v in iv] + [bot]
         lo_best = hi_best = 0.0
-        cur_hi = ivs[0][1] if ivs else None
         prev_end = None
         for (y0, y1) in ivs:
             if prev_end is not None and y0 - prev_end > hi_best - lo_best:

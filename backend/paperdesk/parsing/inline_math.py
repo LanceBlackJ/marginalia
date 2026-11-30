@@ -1290,7 +1290,6 @@ def is_renderable_inline_math(tex: str | None, src: str | None, ai_checked: bool
     if is_noise_inline_math(tex, src, ai_checked):
         return False
     t = (tex or "").strip()
-    s = (src or "").strip()
     # —— 数学结构信号 ——
     # 单个拉丁字母（数学变量）
     if len(t) == 1 and t.isalpha():

@@ -78,7 +78,7 @@ def _from_landing(client: httpx.Client, doi: str, notes: list[str]) -> list[dict
     out: list[dict] = []
     try:
         r = client.get(f"https://doi.org/{doi}", timeout=15, headers={"Accept": "text/html,application/xhtml+xml"})
-    except httpx.HTTPError as exc:
+    except httpx.HTTPError:
         notes.append("无法访问出版商页面")
         return out
     if r.status_code in (401, 403):

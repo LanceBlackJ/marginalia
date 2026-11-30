@@ -11,7 +11,6 @@ from ..ai.providers import LLMError
 from ..ai.router import TaskType, choose_model
 from ..ai.service import AIService
 from ..context import AppContext
-from ..jobs import JobContext
 from ..util import ApiError
 from . import figures
 from . import validate as V
@@ -153,7 +152,6 @@ async def explain_figure_events(
     回答仍然走 ask_figure（看图、图中看不出就明说、数字区分“图上印的/读图估计的”、不在图里的数字会告警）；
     SSE：stage → meta → delta → done{card}（或 error）。卡片 object_type=figure，answer.figure 里带 seen/numbers/warnings。"""
     from ..ai import cards
-    from ..ai import usage as usage_log
     from ..ai.service import llm_error_event
 
     service = AIService(app)

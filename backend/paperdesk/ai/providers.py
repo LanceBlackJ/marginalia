@@ -10,7 +10,7 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import AsyncIterator
 
 import httpx
@@ -300,7 +300,7 @@ def _map_status(status: int, body: str) -> LLMError:
     if status == 400 and any(k in low for k in ("context length", "context_length", "too long", "maximum context", "too many tokens")):
         return LLMError("context_too_long", "发送的内容超过了模型的上下文长度。", status=400)
     if status >= 500:
-        return LLMError("provider_error", f"模型服务暂时不可用，请稍后重试。", retriable=True)
+        return LLMError("provider_error", "模型服务暂时不可用，请稍后重试。", retriable=True)
     return LLMError("provider_error", f"模型服务返回错误 {status}：{body[:200]}")
 
 

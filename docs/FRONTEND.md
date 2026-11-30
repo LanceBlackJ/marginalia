@@ -159,7 +159,7 @@ npm run dev:web
 
 ## 公式与图表理解（F5）
 - `features/formula/`：`Tex.tsx`（KaTeX 渲染，写错的公式原样显示源码）、`math.ts`（把 `\(..\)`、`\[..\]`、裸 `\begin{..}` 规范成 `$..$`/`$$..$$`，并避免把美元金额当公式）、`EquationCardExtras.tsx`（公式卡片：渲染后的公式、转写置信度、对照原文截图、符号表、关系/推导）、`useEquationAtSelection.ts`（选区是否落在公式上，决定是否显示“解释公式”）。
-- `features/figures/FiguresPanel.tsx`：阅读器右侧“图表”标签（框架图/实验图/表格的读图结果、对照原图、追问），`useBlobUrl.ts` 取需要鉴权的图片。
+- `features/figures/useBlobUrl.ts`：取需要鉴权的图片 URL。
 - 右侧标签栏标签较多，现在可横向滚动，切换标签时选中项会滚进可见范围。
 - 契约见 [API-vision.md](API-vision.md)。所有读图结果都标注“视觉模型读图”，读不准的数值只显示“估计”。
 

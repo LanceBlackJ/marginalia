@@ -83,7 +83,6 @@ def handle_code_reanalyze(ctx: JobContext) -> dict:
 
 
 def _run_async(coro_factory, ctx: JobContext):
-    import asyncio
 
     from ..ai.providers import LLMError
     from ..jobs import JobCancelled

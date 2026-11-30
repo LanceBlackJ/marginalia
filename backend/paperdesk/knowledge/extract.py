@@ -298,7 +298,6 @@ def prompt_hint(app: AppContext) -> str | None:
 
 
 def register_jobs(manager: JobManager) -> None:
-    import asyncio
 
     def handle_extract(ctx: JobContext) -> dict:
         return ctx.run_async(extract_candidates(ctx.app, ctx.payload["paper_id"], ctx))

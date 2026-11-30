@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from ..ai.providers import LLMError
@@ -19,7 +18,7 @@ from ..discovery import sources as S
 from ..discovery.models import norm_doi, norm_title
 from ..discovery.search import http_client
 from ..llmjson import ask_json
-from ..util import ApiError, loads
+from ..util import ApiError
 from .evidence import PaperPack, merge_evidence, verify_text
 
 MODES = ("quick", "method", "lineage")

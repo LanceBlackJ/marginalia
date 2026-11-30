@@ -106,7 +106,6 @@ def deterministic_modules(app: AppContext, paper_id: str) -> list[dict]:
         title = re.sub(r"^\s*\d+(\.\d+)*\.?\s*", "", s["title"]).strip(" .")
         while stack and stack[-1][0] >= s["level"]:
             stack.pop()
-        in_method = any(m for _, m, _ in stack)
         in_other = any(o for _, _, o in stack)
         is_other = bool(NOT_METHOD.search(title))
         is_method = bool(METHOD_SECTION.search(title)) and not is_other

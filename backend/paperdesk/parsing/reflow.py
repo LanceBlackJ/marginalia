@@ -237,7 +237,7 @@ def _repair_caption_and_front_fragments(passages: list[Any], figures: list[Any])
             continue
         choices: list[tuple[float, Any]] = []
         for cap_ord, cap in by_caption.items():
-            py0, py1 = p.bbox[1], p.bbox[3]
+            py0 = p.bbox[1]
             cx0, cx1 = cap.bbox[0], cap.bbox[2]
             cy0, cy1 = cap.bbox[1], cap.bbox[3]
             if cap.page != p.page or py0 < cy1 - 1.0:

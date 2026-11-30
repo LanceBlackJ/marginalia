@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import time
 from datetime import date
 
@@ -51,7 +50,7 @@ async def _run_source(name: str, coro) -> tuple[list[Work], dict]:
         return works, {"name": SOURCE_LABELS[name], "ok": True, "count": len(works), "ms": int((time.perf_counter() - t0) * 1000), "error": None}
     except S.SourceError as exc:
         return [], {"name": SOURCE_LABELS[name], "ok": False, "count": 0, "ms": int((time.perf_counter() - t0) * 1000), "error": redact_url_keys(exc)}
-    except Exception as exc:  # noqa: BLE001  任何来源的意外错误都不能拖垮整个检索
+    except Exception:  # noqa: BLE001  任何来源的意外错误都不能拖垮整个检索
         return [], {"name": SOURCE_LABELS[name], "ok": False, "count": 0, "ms": int((time.perf_counter() - t0) * 1000),
                     "error": f"{SOURCE_LABELS[name]} 出错"}
 

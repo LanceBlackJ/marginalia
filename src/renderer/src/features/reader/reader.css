@@ -1010,30 +1010,6 @@ kbd {
   position: relative;
 }
 
-/* ---------- PDF 悬停译文气泡 ---------- */
-.pd-hovertr {
-  position: fixed;
-  z-index: var(--z-float);
-  width: 340px;
-  max-height: 220px;
-  overflow-y: auto;
-  padding: 8px 12px 10px;
-  background: var(--bg);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-pop);
-  font-size: var(--fs-small);
-  line-height: 1.65;
-}
-.pd-hovertr p {
-  margin: 4px 0 0;
-}
-.pd-hovertr-tag {
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--text-2);
-}
-
 /* ---------- PDF 智能层：公式/图/表角标、页边标记、书签 ---------- */
 .pd-page-smart {
   position: absolute;

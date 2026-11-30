@@ -5,7 +5,6 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Any
 
 # 状态：正式发表 / 预印本 / 已接收待出版 / 其它可确认状态
 STATUS_LABELS = {"published": "正式发表", "preprint": "预印本", "accepted": "已接收待出版", "other": "状态未知"}

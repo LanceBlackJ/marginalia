@@ -621,7 +621,7 @@ async def decide(service: AIService, provider, arbiter_model: str, paper_id: str
         return None, "没有模型给出能与原文对上的转写"
     if len(good) == 1:
         return good[0][1], ""
-    (m1, a), (m2, b) = good[0], good[1]
+    a, b = good[0][1], good[1][1]
     if formula.tex_key(a) == formula.tex_key(b):
         return a, ""
     better, diff = await formula._arbitrate(service, provider, arbiter_model, paper_id, png, a, b)
