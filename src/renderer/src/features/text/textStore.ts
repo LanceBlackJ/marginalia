@@ -125,6 +125,9 @@ interface TextState {
   refreshEquations: () => Promise<void>
   startEquations: (manual?: boolean) => Promise<void>
   load: (paperId: string) => Promise<void>
+  /** 阅读期间论文被重新解析（段落序号整体变了）时静默刷新：不清空 items、不进入 loading，
+   *  旧内容先顶着，新内容就位后原地替换 —— 避免整篇白屏并把滚动打回顶部。 */
+  softReload: (paperId: string) => Promise<void>
   reset: () => void
   refreshTranslation: () => Promise<void>
   startTranslation: (auto?: boolean) => Promise<void>
@@ -433,6 +436,19 @@ export const useTextStore = create<TextState>((set, get) => {
       })()
     },
 
+    /** 阅读期间论文被重新解析（段落序号整体变了）时静默刷新：不清空 items、不进入
+     *  loading，旧内容先顶着、新内容就位后原地替换 —— 避免整篇白屏并把滚动打回顶部。 */
+    softReload: async (paperId) => {
+      if (get().paperId !== paperId) return
+      try {
+        const t = await textApi.text(paperId)
+        if (get().paperId !== paperId) return
+        set({ items: t.items, revision: t.revision ?? null })
+      } catch {
+        /* 新段落取不到就维持现状，下次再试 */
+      }
+    },
+
     reset: () => {
       stopPolling()
       set({
@@ -455,11 +471,13 @@ export const useTextStore = create<TextState>((set, get) => {
         if (t.revision && mine && t.revision !== mine && !reloadingStale) {
           reloadingStale = true
           try {
-            await get().load(id)
+            // 段落过期（例如这篇论文在阅读时被重新解析了，序号整体变了）：
+            // 静默换上新版段落，不要整篇 load —— load 会先把 items 清空置为
+            // loading，阅读器瞬间白屏并把滚动打回顶部。
+            await get().softReload(id)
           } finally {
             reloadingStale = false
           }
-          return
         }
         const cellsMissing = (t.cells_total ?? 0) - (t.cells_done ?? 0)
         set({

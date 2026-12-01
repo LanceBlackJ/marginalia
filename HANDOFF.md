@@ -3,6 +3,8 @@
 > 写于 2026-11-11。项目名 Marginalia（仓库目录 / 内部代号 PaperDesk）：Windows 桌面端 AI 论文阅读与研究辅助系统。
 > 用户用中文交流，**请用中文回复**。本文里"已验证 / 未验证"是诚实记录，别当成保证；动手前先对照代码确认。
 
+> **最新一轮（2026-11-30/12-01）**：见 §91 —— 翻译 pipeline 实测（Key 内存态，非 bug）、阅读滚动白屏修复（`textStore.softReload`）、IEEE 收稿信息段归位（`frontMatter` DATE_RE）、reflow 新增 **teaser 图豁免**（`_TEASER_GAP=3`，防止首页摘要旁/模型规模图被硬拖到首次引用处）、CoT 论文整体复核后已 undo 恢复到干净状态。当前运行：后端 8766、vite 5173、MinerU 8765；**API Key 已写回内存（重启会丢）**。
+
 ---
 
 ## 2026-11-25 阅读数据契约重构（进行中）
@@ -875,3 +877,42 @@
 - 阅读器新增通用的“完整解析公式保底”规则：视觉复核已有结果时优先使用视觉结果；视觉裁剪失败时，只有括号配平且含明确数学结构（分式、上下标、等号、希腊字母等）的解析器 TeX 才继续渲染。普通冠词 `a`、孤立变量和不完整分式仍保持普通文字，避免误识别；显式的 `\\theta`、`\\lambda` 等希腊 TeX 不会再被当成普通文本。
 - LATS `Backpropagation` 段落中的 `V(s_i)=\\frac{V(s_{i-1})N(s_{i-1})+r}{N(s_i)}` 已确认进入阅读器渲染结果；不再显示为裸文本。重新解析后自动处理链路也已修复：即使 API Key 在重新解析完成之后才配置，后续启动处理仍会自动排队行内公式复核。
 - 验证：新增阅读器公式保底回归 **4 passed**；完整网关复核任务 `status=completed`、`pending=0`；当前 LATS 阅读器数据中剩余未渲染项均为单独变量/文字层碎片，不再包含完整分式、等式、希腊 TeX 或 `N(s)` 这类短函数公式；网关不可达时的受限环境尝试已停止，没有遗留运行中的后台进程或可见窗口。
+
+## 91. 2026-11-30/12-01 四项修复收口 + CoT 论文 teaser 图落点复核
+
+本轮针对四个点收口（均遵循“改默认行为、不设开关、改完必须实测”和“只动 reflow/`pdf_parser.py`/`frontMatter.ts`/`textStore.ts` 范围内”的约束），并把 CoT 论文的图表落点问题系统复核了一遍。
+
+### 91.1 翻译 pipeline 实测结论：不是代码 bug，是 Key 内存态
+- 用户提供校园 OpenAI 兼容网关 `http://aigw.dlut.edu.cn/v1` 与 API Key（`sk-NDRZ…`）后，用 `PUT /api/settings/ai/secret`（路径带 `/api` 前缀）写入，再 `POST /api/ai/translate` 走 SSE 实测：**200、约 7.4s 返回正确中文译文**。
+- 此前“翻译失败”的根因**不是代码 bug**：`SecretStore` 是纯内存存储，Key 不落盘，**后端一重启就丢失**，翻译接口因此在 `provider()` 处 `no_api_key` 抛出。pipeline 本身（`ai/service.py`、`settings.py`、`api/ai.py`）无 bug。
+- 说明：后端 PID/session 一变就得重新 `PUT /api/settings/ai/secret` 或设 `PD_KEY`。不要把 Key 写进文件/命令历史。
+
+### 91.2 前端阅读滚动白屏修复（`src/renderer/src/features/text/textStore.ts`）
+- 现象：阅读中论文被重新解析（段落 `revision` 过期）时，`refreshTranslation` 调用 `load()` 会先 `set({ items: [] })` 清空 items 并进入 loading → **整篇白屏 + 滚动打回顶部**。
+- `textStore` 新增 `softReload(paperId)`：不清空 items、不进 loading，静默 `GET /papers/{id}/text` 取新段落，`paperId` 未变时原地替换 items/revision；失败则维持现状下次再试。`refreshTranslation` 的过期分支由 `load()` 改为 `softReload()`。
+- 验证：text 目录 **18 个文件 / 220 tests passed**、`tsc -p tsconfig.web.json` 干净、浏览器滚动实测正常。
+
+### 91.3 IEEE / 期刊收稿信息段归入首部（`src/renderer/src/features/text/frontMatter.ts`）
+- 首页 `kind=front` 且带 `Received … accepted …` 的收稿信息行（如 IEEE 论文）原可能被 `lateFrontOrds` 当正文脚注留在阅读流，其实是论文元信息。
+- `lateFrontOrds` 现在排除命中 `DATE_RE`（经 `tidySpaces(stripBroken())` 归一）的 front 段落，把这些收稿日期行留在首部信息块的日期行，不进入阅读正文流。
+
+### 91.4 图表落点：严格首次引用硬锚点 + 本轮新增“teaser 图豁免”（`backend/paperdesk/parsing/reflow.py`）
+- **此前（已完成）**：图/表以正文“第一次提到它”的段落为硬锚点，跨页引用也把图拖到引用段后（修复 Corridor/LATS 图被 `_repair_interposed_passages` 之前的切碎引用拽到错误视觉位的问题）。`MENTION_RE`/`CAPTION_RE` 加入 `Tab\.?`（LATS 正文用 `Tab. N`），`_kind_of` 识别 `tab` 前缀，表不被当成图。
+- **本轮问题**：硬锚点对 **teaser/前置展示图**（首页摘要旁整幅图、或要到正文很深才引用的模型规模图）过于激进——图原本展示在文首、引用在深处，硬拖到引用处反而破坏版面。用 CoT/Corridor/LATS 三篇实测数据校准后得到干净分离：
+  - 普通图表（Corridor/LATS 全部、CoT fig4/5/6/7、Table1）：首次引用与视觉原位置相差 **±2 以内** → 照旧跟引用。
+  - teaser 图（CoT fig1/3/8，fig2 无引用走视觉回退）：首次引用在视觉位置之后 **+6~+19** → 应保留视觉位置。
+- **实现**：新增模块常量 `_TEASER_GAP = 3`。锚点决策改为：`mention_k - original_k >= _TEASER_GAP` 时按 teaser 保留 `original_k` 视觉位置；例外是若原位会把被图切成两半的句子夹在中间（`_continues(main[k], main[k+1])` 成立）则仍挪到 `mention_k`（保护 § 中“图不能切断句子”的既有行为）；否则照旧硬锚到 `mention_k`。无引用仍走 `_visual_anchor`/`original_k` 回退。这是无阈值情绪化判据，依据是实测数据；对 Corridor/LATS 全部接近相邻的图，`mention_k` 不变，行为不回归。
+- `backend/paperdesk/parsing/pdf_parser.py`：`_repair_interposed_passages` 之后**再跑一遍 `reflow`**（幂等 no-op），让被脚注/图表打断后再合并的完整引用段（如 “as shown in Fig. 7 and Fig. 8”）能正确计算首次引用落点。
+- 更新了 reflow 模块 docstring，补充 teaser 豁免说明。
+- 测试：`backend/tests/test_reflow.py` 新增 2 个测试（teaser 保留视觉位置 + 紧邻引用仍跟引用），并更新了若干“紧跟首次引用/跨页移动”用例的断言以反映新（正确）语义。**test_reflow.py 18 passed**（+`test_reading_model.py` 合计 23 passed）。
+
+### 91.5 CoT 论文整体复核结论（已用 undo 恢复干净状态）
+- CoT（`507e63fcb3374cea`，NeurIPS 2022，14 页 8 图，parse_version=169，MineerU 路径）此前从未应用“图表首次引用硬锚点”（passages 是旧版）。触发 reparse 想套用固定后出现**严重回归**：摘要排到作者前、Figure 1 示例文字散落顶部且重复、Figure 3 题注被硬拖到 page7 正文里、“Model scale” 轴标签混进 Figure 4/8 题注。
+- 本轮加完 teaser 豁免后重新 reparse：**Figure 1 停在 ord4（page1，摘要旁）、Figure 2 停在 ord16（page2）、Figure 3 停在 ord32（page4）**——teaser 不再被拖到深处引用处，teaser 豁免在真实论文上生效。
+- 但 reparse 仍残留一个**与本轮改动无关的、预先存在的**问题：这篇论文首页是“整幅占满页面的 teaser 图 + 摘要 + 作者”，当前 MinerU+reflow 管线会把**摘要排到作者前面**、且 Figure 1 的示例样例文字散布页面顶部并重复（front-matter/摘要/首页整幅图三者交互的排序缺陷，第一次 reparse 在我加 teaser 豁免之前就已存在）。
+- **因此对这篇论文执行了 `POST /api/papers/507e63fcb3374cea/reparse/undo`**，恢复到更干净的解析状态（`rev 19d3114aea16`，162 段、8 图；作者→摘要→teaser 图，最贴近真实 PDF）。当前 CoT 数据库为该干净状态。
+- **给后续 AI 的关键结论**：teaser 豁免本身是通用、有测试保护的正确改进，已留在代码里惠及所有论文；但 CoT 这类“首页整幅 teaser 图 + 摘要 + 作者”的 front-matter 乱序是**另一个独立、预先存在的 reflow 排序缺陷**，本次未修复（涉及 reflow 首页 front/abstract/teaser 图的排序，风险较高、需另加测试）。是否深挖它，由下一位接手者/用户决定；在此之前 CoT 保持现状（更贴近 PDF）即可。
+
+### 91.6 当前运行状态与验证汇总
+- 运行中：后端 8766（已重启加载新 reflow 代码，`PAPERDESK_ALLOW_REMOTE=1`，data-dir `..\.devdata`）、vite 5173、MinerU 服务 8765。**API Key 已重新写回当前后端内存（重启会再丢）**。
+- 未 git commit（用户自己提交）；改动文件：`backend/paperdesk/parsing/reflow.py`、`backend/paperdesk/parsing/pdf_parser.py`、`backend/tests/test_reflow.py`、`src/renderer/src/features/text/frontMatter.ts`、`src/renderer/src/features/text/textStore.ts`。`PARSER_VERSION` 仍为 **169**（本轮未提升；reflow/显示层改动靠重启加载，若需触发历史论文重解析再考虑 bump）。

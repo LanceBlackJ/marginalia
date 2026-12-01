@@ -221,7 +221,10 @@ export function splitFront(items: TextItem[]): Split {
   // kind 为 front 的是解析时认出的首页作者信息（通讯作者、单位、版权许可），不管落在哪个章节都归进信息块
   // 但首页底部的作者简介/利益冲突脚注不是作者单位；把它留在原来的阅读流里，
   // 否则会被 FrontBlock 提前显示成“单位”或作者元信息。
-  const lateFrontOrds = new Set(items.filter((i) => i.kind === 'front' && i.text.trim().length >= 100 && FRONT_BODY_PROSE_RE.test(i.text)).map((i) => i.ord))
+  // 首页底部的作者简介/利益冲突脚注（含 "corresponding author/conflict…"）不是作者单位，
+  // 留在阅读流里；但 IEEE/期刊的收稿信息（"Received … accepted …"）也是 front 且常带
+  // "corresponding author" 尾注，它是论文元信息而非正文，应归进首部信息块的日期行。
+  const lateFrontOrds = new Set(items.filter((i) => i.kind === 'front' && i.text.trim().length >= 100 && FRONT_BODY_PROSE_RE.test(i.text) && !DATE_RE.test(tidySpaces(stripBroken(i.text)))).map((i) => i.ord))
   // 旧缓存兼容：部分解析器把“1Google Research … 2MIT … 3Google DeepMind …”
   // 存成正文段落，因为第一家机构名没有 University/Institute 等固定关键词。
   // 只在摘要/首个长正文之前、首页的编号机构行上启用，避免把正文里的编号列表搬到首部。

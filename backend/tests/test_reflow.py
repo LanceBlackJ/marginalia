@@ -12,6 +12,10 @@ def test_caption_and_mention_parsing():
     assert caption_key("Table 2. Results") == ("table", "2")
     assert caption_key("图 3 实验结果") == ("fig", "3")
     assert mentioned("As shown in Figures 1 and 3, and Table 2(a), 见图4。") == {("fig", "1"), ("fig", "3"), ("table", "2"), ("fig", "4")}
+    # Tab. 缩写必须识别为表格而非图（见 LATS：正文用 "Tab. N" 引用表格）
+    assert mentioned("We observe in Tab. 2 and Tab. 3 that internal reasoning helps.") == {("table", "2"), ("table", "3")}
+    assert mentioned("In Tab. 4 and Tab. 5 we report Pass@1.") == {("table", "4"), ("table", "5")}
+    assert caption_key("Tab.6 实验结论") == ("table", "6")
     assert caption_key("Some ordinary sentence.") is None
 
 
@@ -58,8 +62,8 @@ def test_unmentioned_figure_stays_where_it_was_and_noop_when_already_in_place():
     assert [p.kind for p in ps] == ["paragraph", "caption", "paragraph"]
 
 
-def test_same_page_figure_does_not_jump_ahead_of_complete_following_paragraphs():
-    """图在同页后面时，首次引用不能把题注插进后续完整段落中。"""
+def test_figure_follows_first_mention_even_with_following_complete_paragraphs():
+    """图同页有正文引用时，紧跟首次引用段落之后，即使后面还有完整段落。"""
     ps = [
         P(0, "paragraph", "As shown in Figure 11, the first experiment is discussed here.", page=18, box=(0, 240, 400, 270)),
         P(1, "paragraph", "Moreover, the second experiment is discussed in the next paragraph.", page=18, box=(0, 280, 400, 310)),
@@ -70,13 +74,12 @@ def test_same_page_figure_does_not_jump_ahead_of_complete_following_paragraphs()
     ]
     figs = [NS(caption_ord=4, inner_ord=3, page=18, bbox=(0, 350, 400, 505), label="Figure 11", kind="figure")]
     assert reflow(ps, figs, []) is True
-    assert [p.kind for p in ps] == ["paragraph", "paragraph", "paragraph", "caption", "figure_text", "paragraph"]
+    assert [p.kind for p in ps] == ["paragraph", "caption", "figure_text", "paragraph", "paragraph", "paragraph"]
     assert ps[0].text.startswith("As shown")
-    assert ps[2].text.startswith("Overall")
 
 
-def test_same_page_figure_before_first_mention_stays_before_following_body():
-    """整宽图在首段前、首次引用在列表项中时，图不能被挪到列表后。"""
+def test_figure_before_first_mention_moves_to_after_the_mention():
+    """整宽图视觉上在首段前、首次引用在列表项中时，图要挪到引用列表项之后。"""
     ps = [
         P(0, "figure_text", "template labels", page=2, box=(0, 80, 400, 300)),
         P(1, "caption", "Figure 1: Template", page=2, box=(0, 310, 400, 330)),
@@ -86,7 +89,7 @@ def test_same_page_figure_before_first_mention_stays_before_following_body():
     ]
     figs = [NS(caption_ord=1, inner_ord=0, page=2, bbox=(0, 70, 400, 305), label="Figure 1", kind="figure")]
     assert reflow(ps, figs, []) is True
-    assert [p.kind for p in ps] == ["caption", "figure_text", "paragraph", "paragraph", "paragraph"]
+    assert [p.kind for p in ps] == ["paragraph", "paragraph", "caption", "figure_text", "paragraph"]
 
 
 def test_homepage_abstract_float_comes_after_front_and_abstract():
@@ -114,8 +117,8 @@ def test_unmentioned_same_page_figure_uses_visual_position():
     assert [p.kind for p in ps] == ["caption", "figure_text", "paragraph"]
 
 
-def test_same_page_visual_position_wins_over_a_later_cross_page_mention():
-    """图在当前页已有可靠坐标时，不能被后续页面的首次引用拖走。"""
+def test_cross_page_mention_moves_figure_to_the_mention():
+    """图在当前页已有坐标，但首次引用在后续页时，也要挪到引用之后（跨页）。"""
     ps = [
         P(0, "paragraph", "Body text below the figure.", page=5, box=(0, 300, 400, 340)),
         P(1, "caption", "Figure 2: Results", page=5, box=(250, 220, 500, 240)),
@@ -124,7 +127,40 @@ def test_same_page_visual_position_wins_over_a_later_cross_page_mention():
     ]
     figs = [NS(caption_ord=1, inner_ord=2, page=5, bbox=(250, 70, 500, 215), label="Figure 2", kind="figure")]
     assert reflow(ps, figs, []) is True
-    assert [p.kind for p in ps] == ["caption", "figure_text", "paragraph", "paragraph"]
+    assert [p.kind for p in ps] == ["paragraph", "paragraph", "caption", "figure_text"]
+
+
+def test_teaser_figure_with_far_mention_keeps_visual_position():
+    """首页摘要旁/正文深处才引用的 teaser 整幅图，不能硬拖到首次引用处破坏版面。"""
+    ps = [
+        P(0, "front", "Jason Wei, Xuezhi Wang", page=1, box=(40, 100, 360, 120)),
+        P(1, "paragraph", "We explore chain-of-thought prompting. Abstract ends here.", page=1, box=(40, 135, 300, 190)),
+        P(2, "caption", "Figure 1: Overview of the approach", page=1, box=(108, 430, 506, 490)),
+        P(3, "figure_text", "Standard prompting chain-of-thought prompting", page=1, box=(113, 220, 498, 420)),
+        P(4, "paragraph", "The NLP landscape has been revolutionized by language models.", page=2, box=(40, 100, 300, 200)),
+        P(5, "paragraph", "We introduce related work and background.", page=2, box=(40, 210, 300, 300)),
+        P(6, "paragraph", "Figure 1 shows an end-to-end example of the method.", page=4, box=(40, 100, 300, 200)),
+        P(7, "paragraph", "Closing remarks and limitations.", page=4, box=(40, 210, 300, 300)),
+    ]
+    figs = [NS(caption_ord=2, inner_ord=3, page=1, bbox=(113, 220, 498, 420), label="Figure 1", kind="figure")]
+    reflow(ps, figs, [])
+    # teaser 图保留在摘要后（第 1 页），不被拖到第 4 页的首次引用（Figure 1 shows...）之后
+    kinds = [p.kind for p in ps]
+    assert kinds == ["front", "paragraph", "caption", "figure_text", "paragraph", "paragraph", "paragraph", "paragraph"], kinds
+
+
+def test_near_mention_figure_still_follows_mention():
+    """首次引用紧邻图（相差 1~2 段）时仍跟到引用段之后，不被误判成 teaser。"""
+    ps = [
+        P(0, "paragraph", "Intro paragraph before the results figure.", page=15, box=(0, 100, 300, 130)),
+        P(1, "caption", "Figure 9: Results", page=15, box=(0, 380, 300, 400)),
+        P(2, "figure_text", "plot labels", page=15, box=(0, 140, 300, 370)),
+        P(3, "paragraph", "As shown in Figure 9, the model improves accuracy.", page=15, box=(0, 410, 300, 440)),
+        P(4, "paragraph", "A following paragraph.", page=15, box=(0, 450, 300, 480)),
+    ]
+    figs = [NS(caption_ord=1, inner_ord=2, page=15, bbox=(0, 135, 300, 375), label="Figure 9", kind="figure")]
+    assert reflow(ps, figs, []) is True
+    assert [p.kind for p in ps] == ["paragraph", "paragraph", "caption", "figure_text", "paragraph"]
 
 
 def test_top_of_later_page_float_does_not_move_before_the_document():

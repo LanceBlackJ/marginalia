@@ -1074,6 +1074,12 @@ def parse_pdf(path: Path, ocr_pages: dict[int, list[layout.Span]] | None = None,
                 reflow.reflow(parsed.passages, parsed.figures, parsed.equations)
             _repair_author_front_passages(parsed.passages)
             _repair_interposed_passages(parsed)
+            # _repair_interposed_passages 会把被脚注/图表打断的正文段落恢复完整，
+            # 引用图/表的文字（如 “as shown in Fig. 7 and Fig. 8”）只有在此之后
+            # 才作为完整段落出现，之前跑的 reflow 算出的“首次引用”落点会因此不准。
+            # 结构都定了之后，再跑一遍 reflow 让图/表稳定地紧跟首次引用（幂等，
+            # 对已经正确的数据是 no-op）。
+            reflow.reflow(parsed.passages, parsed.figures, parsed.equations)
             return parsed
         finally:
             doc.close()

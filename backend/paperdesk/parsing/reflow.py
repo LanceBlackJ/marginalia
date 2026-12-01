@@ -3,7 +3,9 @@
 PDF 里图表按版面位置夹在正文中间：常常把一个句子从中间切成两半（“…methods that use | 图 1 | pyramids of images…”），
 或者离提到它的地方隔了好几页。这里把每张图/表（图注 + 图里的文字 + 表里的数据）作为一组拿出正文流，
 放回“第一次提到它的段落”后面（没有段落提到它就放回原来前一段的后面），并保证不会插进被切成两半的句子里。
-纯函数、不依赖 PDF：输入段落、图实体、公式实体，原地改顺序并重新编号（ord 即阅读顺序）。
+例外的是 teaser/前置展示图——图原本就排在其首次引用之前（首页摘要旁、或要到正文深处才引用的模型规模图）：
+硬拖到引用处会破坏版面，这种保留图的视觉/原位置。纯函数、不依赖 PDF：输入段落、图实体、公式实体，
+原地改顺序并重新编号（ord 即阅读顺序）。
 """
 from __future__ import annotations
 
@@ -18,16 +20,23 @@ ABBREVIATED_REFERENCE_END = re.compile(
 )
 _ID = r"[A-Z]?\d+(?:\.\d+)?"
 _SEP = r"(?:\s*(?:,|，|、|and|&|和|与|及|–|—|-|to)\s*)"
-# 正文里的“提到”：Figure 1 / Figs. 2 and 3 / Fig. 4(a) / 图 5 / Table 2 / 表 3
+# 正文里的“提到”：Figure 1 / Figs. 2 and 3 / Fig. 4(a) / 图 5 / Table 2 / Tab. 3 / 表 4
 MENTION_RE = re.compile(
-    rf"(?<![A-Za-z])(Figures?|Figs?\.?|图|Tables?|表)\s*({_ID}[a-z]?(?:{_SEP}{_ID}[a-z]?)*)", re.IGNORECASE
+    rf"(?<![A-Za-z])(Figures?|Figs?\.?|图|Tables?|Tab\.?|表)\s*({_ID}[a-z]?(?:{_SEP}{_ID}[a-z]?)*)", re.IGNORECASE
 )
-CAPTION_RE = re.compile(rf"(?<![A-Za-z])(Figure|Fig\.?|FIGURE|图|Table|TABLE|表)\s*({_ID})", re.IGNORECASE)
+CAPTION_RE = re.compile(rf"(?<![A-Za-z])(Figure|Fig\.?|FIGURE|图|Table|TABLE|Tab\.?|表)\s*({_ID})", re.IGNORECASE)
 ID_RE = re.compile(_ID)
+
+# teaser/前置展示图的判定：图在阅读流里的原位置比“第一次提到它”的段落
+# 靠前超过这么多段，才认为是提前展示的整幅/模型规模图（保留视觉位置）；
+# 否则视为紧邻引用的普通图表，要跟到引用段之后。实测普通图表的引用与
+# 图原位置相差通常在 ±2 以内，而 teaser 图（如首页摘要旁、正文深处才引用
+# 的整幅图）相差可达 6~20+，取 3 即可干净分离。
+_TEASER_GAP = 3
 
 
 def _kind_of(word: str) -> str:
-    return "table" if word.lower().startswith(("table", "表")) else "fig"
+    return "table" if word.lower().startswith(("table", "tab", "表")) else "fig"
 
 
 def caption_key(text: str) -> tuple[str, str] | None:
@@ -65,32 +74,6 @@ def _continues(prev: Any, nxt: Any) -> bool:
 def _inside(p: Any, box: tuple[float, float, float, float], pad: float = 4.0) -> bool:
     cx, cy = (p.bbox[0] + p.bbox[2]) / 2, (p.bbox[1] + p.bbox[3]) / 2
     return box[0] - pad <= cx <= box[2] + pad and box[1] - pad <= cy <= box[3] + pad
-
-
-def _same_page_visual_anchor(passages: list[Any], main: list[int], first_k: int,
-                             original_k: int, caption_index: int, figure_box: tuple[float, float, float, float] | None) -> int:
-    """同页正文已经完整结束时，把图表留在原始视觉位置之后。
-
-    “第一次引用后立即插入”只适用于图表确实切断了正在阅读的句子。若同一页
-    还有完整的后续段落，并且图/表在这些段落之后才出现，强行提前会把图注
-    插进正文中间（例如先讨论 Fig. 11a，后面还有 Fig. 11b 和 Overall 两段）。
-    这里用图区域/题注的页面坐标找最后一个位于图前的正文段落；跨页情况仍
-    保留原有的“首次引用后”策略。
-    """
-    if original_k <= first_k or caption_index < 0:
-        return first_k
-    first = passages[main[first_k]]
-    caption = passages[caption_index]
-    if first.page != caption.page:
-        return first_k
-    visual_y = figure_box[1] if figure_box is not None else caption.bbox[1]
-    candidates = [
-        k for k in range(first_k, original_k + 1)
-        if passages[main[k]].page == caption.page
-        and passages[main[k]].kind == "paragraph"
-        and passages[main[k]].bbox[3] <= visual_y + 4.0
-    ]
-    return max(candidates) if candidates else first_k
 
 
 def _visual_anchor(passages: list[Any], main: list[int], fallback: int, caption_index: int,
@@ -540,16 +523,12 @@ def reflow(passages: list[Any], figures: list[Any], equations: list[Any]) -> boo
 
     # 2. 每组的落点：第一次提到它的段落（找不到就是原来紧挨着的前一段）
     first_mention: dict[tuple[str, str], int] = {}  # 提到某图/表的第一个正文段落（在 main 里的位置）
-    # 同页引用单独记录。跨页的正文引用不能把本页视觉上已经出现的图
-    # 拖到后面的引用处；先按当前页的版面位置放置，再用跨页引用做兜底。
-    same_page_mention: dict[tuple[int, tuple[str, str]], int] = {}
     for k, idx in enumerate(main):
         p = passages[idx]
         if p.kind != "paragraph":
             continue
         for key in mentioned(p.text):
             first_mention.setdefault(key, k)
-            same_page_mention.setdefault((p.page, key), k)
 
     anchor_of: dict[int, int] = {}  # 组（图注下标）→ main 里的落点位置
     figure_box_of: dict[int, tuple[float, float, float, float]] = {}
@@ -559,43 +538,34 @@ def reflow(passages: list[Any], figures: list[Any], equations: list[Any]) -> boo
     for ci in groups:
         key = caption_key(passages[ci].text)
         page = passages[ci].page
-        k = first_mention.get(key) if key else None
-        same_k = same_page_mention.get((page, key)) if key else None
         before = [pos_in_main[i] for i in main if i < ci]
         original_k = (before[-1]) if before else -1
         figure_box = figure_box_of.get(passages[ci].ord)
-        has_same_page_body = any(passages[idx].page == page for idx in main)
-        if same_k is not None:
-            # 同页正文引用优先于跨页的全局首次引用；视觉坐标可以判断
-            # 图是在引用之前还是之后，避免图注被插入句子或段落中间。
-            k = same_k
-            # 同页的版面坐标优先于“首次引用”启发式：图在首次引用之前
-            # 就应留在正文之前；图在首次引用之后则不能跳过同页完整段落。
-            visual_k = _visual_anchor(passages, main, k, ci, figure_box)
-            if figure_box is not None and figure_box[1] < passages[main[k]].bbox[1] - 2.0:
-                k = visual_k
-            elif original_k > k:
-                k = _same_page_visual_anchor(passages, main, k, original_k, ci, figure_box)
-        elif figure_box is not None and has_same_page_body:
-            # 没有同页正文引用时，即使全文稍后才第一次提到该图，也要
-            # 先把图放回它在当前页面的真实视觉位置。ReAct 的右栏图、
-            # 页面顶部整宽图等都会走这里；这是通用的页面级规则。
-            visual_k = _visual_anchor(passages, main, original_k, ci, figure_box)
-            # 如果对象流顺序本来就和页面坐标一致，不要破坏原有的
-            # “首次引用后插入”行为；只有坐标明确证明它被放错位置时才
-            # 用视觉落点覆盖跨页首次引用。
-            if k is None or visual_k != original_k:
-                k = visual_k
-            elif original_k < 0:
-                # 已经在当前页流的最前面且视觉位置同样在正文之前，
-                # 再次重排时保持这个落点，避免二次重排又被跨页首次引用拖走。
+
+        # 图表的阅读落点：紧邻/在其首次引用之后的图，硬锚到“第一次提到它”的段落
+        # （无论引用段与题注是否同页、图原本视觉上是否更早出现，都紧跟首次引用，
+        # 包括跨页引用把图从别的页拖到这里）。但图如果在阅读流里原本就排在它的
+        # 首次引用之前（teaser/前置展示图：如首页摘要旁的整幅图、或要到正文很深
+        # 才引用的模型规模图），硬拖到引用处反而破坏版面，这时保留图的视觉/原位置。
+        mention_k = first_mention.get(key) if key else None
+        if mention_k is None:
+            # 没有被正文提到的图表：退回视觉位置，或紧邻它前面的段落。
+            if figure_box is not None and any(passages[idx].page == page for idx in main):
+                k = _visual_anchor(passages, main, original_k, ci, figure_box)
+            else:
                 k = original_k
-        elif k is None:
-            # 没有段落提到，且没有足够的同页坐标：退回原始相邻位置。
-            k = original_k
-        elif passages[main[k]].page == page:
-            # 兼容没有图实体坐标但题注仍在同页的情况。
-            k = _same_page_visual_anchor(passages, main, k, original_k, ci, figure_box)
+        elif mention_k - original_k >= _TEASER_GAP:
+            # 图原本明显排在首次引用之前（teaser/前置展示图，如首页摘要旁、或要到
+            # 正文深处才引用的模型规模图）：保留视觉/原位置，不让它被引用硬拖走破坏
+            # 版面。例外：若原位会把一段被图切成两半的句子夹在中间（前后两段其实
+            # 是同一句话，见 _continues），则不能停在那，仍要挪到引用处把句子还回来。
+            if 0 <= original_k < len(main) - 1 and _continues(passages[main[original_k]], passages[main[original_k + 1]]):
+                k = mention_k
+            else:
+                k = original_k
+        else:
+            # 引用紧邻或位于图之前：硬锚到首次引用段之后。
+            k = mention_k
 
         # 首页双栏论文常把 Figure 1 放在摘要右栏。视觉坐标会让它落到
         # main 的最前面，但人类阅读顺序应先看到标题/作者/摘要，再看到
@@ -652,7 +622,7 @@ def reflow(passages: list[Any], figures: list[Any], equations: list[Any]) -> boo
         page_items.sort(key=lambda item: (item[1][1], item[1][0], item[0]))
         rows: list[dict[str, float]] = []
         for ci, box in page_items:
-            _, x0, y0, x1, y1 = box
+            _, _x0, y0, _x1, y1 = box
             height = max(1.0, y1 - y0)
             best_row = None
             best_score = None
