@@ -2238,6 +2238,19 @@ def segment_paragraphs(lines: list[Line], page_no: int, body: float, *, in_refer
             # fused whenever the publisher uses tight vertical spacing.
             elif dy > 1.35 * lead or dy < -0.2 * lead:
                 brk = True
+            elif (
+                prev.text.rstrip().endswith((".", "?", "!", "。", "？", "！"))
+                and (ln.text[:1].isupper() or bool(re.match(r"[一-鿿]", ln.text[:1])))
+                and (
+                    ln.x0 - min(l.x0 for l in cur) > 0.5 * ln.size
+                    or dy > 1.1 * lead
+                )
+                and id(ln) not in step_ids
+            ):
+                # 上一行以强句末标点收尾，下一行以大写/汉字开头，且有首行缩进
+                # 或比正常行距略大的垂直间隙：这是新段落，即便两行之间
+                # 几乎没有空白也不应并成同一 passage。
+                brk = True
             elif abs(ln.size - prev.size) / max(prev.size, 1) > 0.18:
                 brk = True
             elif ln.size < 0.9 * prev.size and not is_math:

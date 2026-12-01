@@ -3,7 +3,7 @@ import type { TextItem } from '@/lib/api.text'
 import type { BBox, OutlineItem } from '@/lib/types'
 import { isAbstractSection, isFrontSection, splitFront, type FrontInfo } from './frontMatter'
 import { joinParts } from './textClean'
-import { isSafeInlineTex, normalizeInlineText, normalizeInlineTex } from './inlineMath'
+import { isSafeInlineTex, normalizeInlineText, normalizeInlineTex, splitInlineMath } from './inlineMath'
 
 export type ReadView = 'text' | 'both' | 'target' | 'pdf' | 'split'
 export const READ_VIEWS: ReadView[] = ['text', 'both', 'target', 'pdf', 'split']
@@ -609,6 +609,35 @@ export function mathRanges(text: string, runs: Array<{ src: string; tex: string 
       candidates.push([i, end, tex])
       from = i + 1
     }
+  }
+  // 后端 math_json 的 src 与正文文字层可能来自两套不同的提取流程：
+  // 例如正文里是 ``$s_f$``、``x ∈ ℝ¹⁰``、``pₖ``，而后端 src 记的是
+  // ``s_f``、``x ∈ R 10``、``p k``。上面的精确/结构化匹配会漏掉这些。
+  // 作为兜底，对正文再跑一次基于字符模式的识别（$…$、希腊字母、
+  // Unicode 上下标等），把后端没覆盖到的真公式补回来。只取与已有
+  // 候选不重叠的片段，避免重复渲染。
+  const inlineHits = splitInlineMath(text)
+  let inlinePos = 0
+  for (const piece of inlineHits) {
+    if (!('tex' in piece)) continue
+    const src = piece.src
+    if (!src) continue
+      // 在原文里定位这个 src（splitInlineMath 在归一化后的文本上运行，
+      // 但归一化只修复 TeX 命令，不改普通文字，所以 src 应能在原文找到）
+      let at = text.indexOf(src, inlinePos)
+      if (at < 0) continue
+      const end = at + src.length
+      // 边界检查：前后不能是字母数字（避免把单词中间的字母当公式）
+      const before = at > 0 ? text[at - 1] : ''
+      const after = text[end] ?? ''
+      if (/[A-Za-z0-9_]/.test(before) || /[A-Za-z0-9_]/.test(after)) {
+        inlinePos = end
+        continue
+      }
+      if (!candidates.some(([a, b]) => at < b && end > a)) {
+        candidates.push([at, end, piece.tex])
+      }
+      inlinePos = end
   }
   // 同一位置常同时有“a”“at”和“a_{t}”。先取最长的完整片段，避免
   // 短片段把完整公式切碎；不同位置仍按原文顺序保留。

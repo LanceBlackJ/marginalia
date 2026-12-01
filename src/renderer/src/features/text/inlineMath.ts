@@ -50,6 +50,41 @@ const RAW_FUNCTION_MATH_RE = /(?<![\p{L}\p{N}_])([A-Za-z]{2,})\(([A-Za-z0-9_{} ,
 // O( … )：内部只允许字母数字、| + - * / ^ , . 空格和一层括号
 const BIGO_RE = /(?<![\p{L}\p{N}])O\(((?:[A-Za-z0-9|+\-*/^,. ]|\([A-Za-z0-9|+\-*/^,. ]*\))+)\)/gu
 
+// Unicode 上下标字符 → ASCII 等价。PDF 文字层常把 ``p_k`` 线性化成 ``pₖ``（下标 Unicode），
+// 把 ``x^2`` 线性化成 ``x²``。这些在正文里与普通文字相邻时不应被误判，但紧跟在
+// 单个字母/希腊字母后面时几乎必然是数学上下标。
+const UNICODE_SUBSCRIPT: Record<string, string> = {
+  '₀': '0', '₁': '1', '₂': '2', '₃': '3', '₄': '4',
+  '₅': '5', '₆': '6', '₇': '7', '₈': '8', '₉': '9',
+  'ₐ': 'a', 'ₑ': 'e', 'ₒ': 'o', 'ₓ': 'x', 'ₔ': 'e',
+  'ᵢ': 'i', 'ᵣ': 'r', 'ᵤ': 'u', 'ᵥ': 'v',
+  'ₛ': 's', 'ₜ': 't',
+  'ᵦ': 'β', 'ᵧ': 'γ', 'ᵨ': 'ρ', 'ᵩ': 'φ', 'ᵪ': 'χ',
+}
+const UNICODE_SUPERSCRIPT: Record<string, string> = {
+  '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4',
+  '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9',
+  '⁺': '+', '⁻': '-', '⁼': '=', '⁽': '(', '⁾': ')',
+  'ᵃ': 'a', 'ᵇ': 'b', 'ᶜ': 'c', 'ᵈ': 'd', 'ᵉ': 'e',
+  'ᶠ': 'f', 'ᵍ': 'g', 'ʰ': 'h', 'ⁱ': 'i', 'ʲ': 'j',
+  'ᵏ': 'k', 'ˡ': 'l', 'ᵐ': 'm', 'ⁿ': 'n', 'ᵒ': 'o',
+  'ᵖ': 'p', 'ʳ': 'r', 'ˢ': 's', 'ᵗ': 't', 'ᵘ': 'u',
+  'ᵛ': 'v', 'ʷ': 'w', 'ʸ': 'y', 'ᶻ': 'z',
+}
+
+function normalizeUnicodeMathChar(ch: string): string {
+  if (ch in UNICODE_SUBSCRIPT) return UNICODE_SUBSCRIPT[ch]
+  if (ch in UNICODE_SUPERSCRIPT) return UNICODE_SUPERSCRIPT[ch]
+  return ch
+}
+
+// 单个字母/希腊字母紧跟一个或多个 Unicode 上下标：``pₖ``、``τ₁``、``x²``。
+// 只在前面是单个基字符时触发，避免把普通的单词缩写误判。
+const UNICODE_SCRIPT_RE = new RegExp(
+  `(?<![A-Za-z0-9_])([A-Za-z${Object.keys(GREEK).join('')}])([${Object.keys(UNICODE_SUBSCRIPT).join('')}${Object.keys(UNICODE_SUPERSCRIPT).join('')}]{1,8})(?![A-Za-z0-9_])`,
+  'gu'
+)
+
 // 某些 PDF 的文字层会把 `p_k^1` 线性化成 `p1k`。仅在向量方括号
 // 或明确的变量语境中恢复上下标，避免把普通的单词/编号误判成公式。
 const COMPACT_VECTOR_RE = /(?<![A-Za-z0-9_])\[((?:[A-Za-z])\d{1,2}(?:[A-Za-z])(?:[*∗])?)(?:\s+((?:[A-Za-z])\d{1,2}(?:[A-Za-z])(?:[*∗])?))+\]\s*(?:\^\s*)?T\b/gu
@@ -274,6 +309,13 @@ export function splitInlineMath(text: string): MathPiece[] {
   }
   for (const m of text.matchAll(GREEK_RE)) {
     hits.push({ start: m.index!, end: m.index! + m[0].length, tex: GREEK[m[1]] })
+  }
+  for (const m of text.matchAll(UNICODE_SCRIPT_RE)) {
+    const base = m[1]
+    const scripts = m[2]
+    const baseTex = GREEK[base] ?? base
+    const scriptTex = [...scripts].map(ch => normalizeUnicodeMathChar(ch)).join('')
+    hits.push({ start: m.index!, end: m.index! + m[0].length, tex: `${baseTex}_{${scriptTex}}` })
   }
   if (hits.length === 0) return [{ text }]
   hits.sort((a, b) => a.start - b.start || b.end - a.end)

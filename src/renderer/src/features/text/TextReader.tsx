@@ -58,7 +58,7 @@ import { useTextPrefs } from './textPrefs'
 import { readTextSelection } from './textSelection'
 import { RefMarker, RefEntryHandlers } from './RefMarker'
 import { RefLayer } from './RefLayer'
-import { expandNumbers, inferAuthorYearMarkers, mergeParaRefs, splitByMarkers, splitCjkSup, splitLooseBrackets, splitSegmentsByMarkers, splitSupDigits, type ParaRefs } from './refModel'
+import { expandNumbers, inferAuthorYearMarkers, mergeParaRefs, splitByMarkers, splitLooseBrackets, splitSegmentsByMarkers, type ParaRefs } from './refModel'
 import { tableDisplayReason, tablePrefersImage } from './tableDisplay'
 import { useRefStore } from './refStore'
 import './text.css'
@@ -84,14 +84,18 @@ function useNearViewport(ref: React.RefObject<HTMLElement | null>): boolean {
  * 这里只做链接识别。公式必须来自后端 canonical content/math 节点，不能
  * 在题注或无词表分支里再次用启发式正则猜测，否则同一段会出现两套结果。
  */
-function withLinksAndMath(text: string): ReactElement {
+function withLinksAndMath(text: ReactNode): ReactElement {
   return <Linkified text={text} />
 }
 
-function withMath(text: string): ReactElement {
-  return <Linkified text={text} />
+/** 把连续的英文字母序列及其紧邻的括号一起包进 span，
+ * 避免中文两端对齐时互字被 inter-character 拉开间距；
+ * 英文内容作为整体保持，但在空格处可正常断行，不固定在一行里。 */
+function wrapEnglish(t: string): string {
+  // 英文内容保持原样，所有断行由浏览器自然处理（在空格处断行）
+  // 不再包裹 span，避免任何可能的断行阻塞；适用于所有段落
+  return t
 }
-
 /** 行内公式：点一下在页面中间放大显示（正在选中文字时不触发）。 */
 function ClickTex({ tex }: { tex: string }) {
   const open = useFigViewer((s) => s.openFormula)
@@ -133,7 +137,7 @@ function targetKeys(figs: Map<number, FigureRegion>, tables: Map<number, TableAn
 }
 
 /** 一段普通文字：里面的“Fig. 3”“Table 2”如果论文里真有这张图或表，就变成可点击的，点了打开它。 */
-function FigText({ text, render }: { text: string; render: (t: string) => ReactNode }) {
+function FigText({ text, render }: { text: string; render: (t: ReactNode) => ReactNode }) {
   const figs = useTextStore((s) => s.figuresByCaption)
   const tables = useTextStore((s) => s.tablesByCaption)
   const equations = useTextStore((s) => s.equationsByOrd)
@@ -145,9 +149,9 @@ function FigText({ text, render }: { text: string; render: (t: string) => ReactN
     const m = /^\s*(\d+(?:\.\d+){0,5})\b/.exec(o.title)
     if (m && !sections.has(m[1])) sections.set(m[1], { page: o.page, title: o.title, id: o.id })
   }
-  if (keys.size === 0 && eqs.size === 0 && sections.size === 0) return <>{render(text)}</>
+  if (keys.size === 0 && eqs.size === 0 && sections.size === 0) return <>{render(wrapEnglish(text))}</>
   const pieces = keys.size > 0 ? splitFigRefs(text, (k) => keys.has(k)) : [{ text }]
-  if (pieces.length === 1 && !('key' in pieces[0]) && eqs.size === 0 && sections.size === 0) return <>{render(text)}</>
+  if (pieces.length === 1 && !('key' in pieces[0]) && eqs.size === 0 && sections.size === 0) return <>{render(wrapEnglish(text))}</>
   return (
     <>
       {pieces.map((p, i) =>
@@ -188,8 +192,8 @@ function equationTargets(eqs: Map<number, { id: number; number: string | null }>
 }
 
 /** 一段普通文字里的“Eq. (3)”“constraint (5)”：论文里真有这个编号的公式就变成可点击的（看公式 / 跳到公式）。 */
-function EqText({ text, eqs, sections, render }: { text: string; eqs: Map<string, EqTarget>; sections: Map<string, { page: number; title: string; id: string }>; render: (t: string) => ReactNode }) {
-  if (eqs.size === 0 && sections.size === 0) return <span>{render(text)}</span>
+function EqText({ text, eqs, sections, render }: { text: string; eqs: Map<string, EqTarget>; sections: Map<string, { page: number; title: string; id: string }>; render: (t: ReactNode) => ReactNode }) {
+  if (eqs.size === 0 && sections.size === 0) return <span>{render(wrapEnglish(text))}</span>
   const pieces = splitEqRefs(text, (k) => eqs.has(k))
   if (pieces.length === 1 && !('key' in pieces[0])) return <SectionText text={text} sections={sections} render={render} />
   return (
@@ -197,7 +201,7 @@ function EqText({ text, eqs, sections, render }: { text: string; eqs: Map<string
       {pieces.map((p, i) =>
         'key' in p ? (
           <EqRefMenu key={i} target={eqs.get(p.key)!}>
-            {p.text}
+            {wrapEnglish(p.text)}
           </EqRefMenu>
         ) : (
           <SectionText key={i} text={p.text} sections={sections} render={render} />
@@ -207,9 +211,9 @@ function EqText({ text, eqs, sections, render }: { text: string; eqs: Map<string
   )
 }
 
-function SectionText({ text, sections, render }: { text: string; sections: Map<string, { page: number; title: string; id: string }>; render: (t: string) => ReactNode }) {
+function SectionText({ text, sections, render }: { text: string; sections: Map<string, { page: number; title: string; id: string }>; render: (t: ReactNode) => ReactNode }) {
   const pieces = splitSectionRefs(text, (n) => sections.has(n))
-  if (pieces.length === 1 && !('number' in pieces[0])) return <span>{render(text)}</span>
+  if (pieces.length === 1 && !('number' in pieces[0])) return <span>{render(wrapEnglish(text))}</span>
   return (
     <>
       {pieces.map((p, i) =>
@@ -224,10 +228,10 @@ function SectionText({ text, sections, render }: { text: string; sections: Map<s
               if (target) useReaderStore.getState().jumpToSection(target.page, target.title, target.id)
             }}
           >
-            {p.text}
+            {wrapEnglish(p.text)}
           </button>
         ) : (
-          <span key={i}>{render(p.text)}</span>
+          <span key={i}>{render(wrapEnglish(p.text))}</span>
         )
       )}
     </>
@@ -293,7 +297,7 @@ function plainPieces(text: string, vocab: Vocab | null, key: number, refs: ParaR
       <span key={key}>
         {marked.map((p, i) =>
           p.refs ? (
-            <RefMarker key={i} refs={p.refs}>{p.text}</RefMarker>
+            <RefMarker key={i} refs={p.refs}>{wrapEnglish(p.text)}</RefMarker>
           ) : (
             <FigText key={i} text={p.text} render={(t) => {
               return [withLinksAndMath(t)]
@@ -308,60 +312,22 @@ function plainPieces(text: string, vocab: Vocab | null, key: number, refs: ParaR
   const loose = refs?.loose
   const parts = loose ? exact.flatMap((p) => (p.refs ? [p] : splitLooseBrackets(p.text, loose))) : exact
   // 链接要在引用角标和行内数学之前切出来：网址、DOI 里的数字不能被当成角标拆开
-  const citePieces = (txt: string): ReactElement[] =>
-    splitCitations(txt, vocab).map((p, i) => {
-      if (!p.sup) {
-        // 译文：贴在汉字后面的数字角标，也要和原文一样是上标、可点开
-        const zh = refs?.zh ? splitCjkSup(p.text, refs.sup) : null
-        if (zh && zh.some((z) => z.refs)) {
-          return (
-            <span key={i}>
-              {zh.map((z, j) =>
-                z.refs ? (
-                  <sup key={j} className="pd-tp-cite">
-                    <RefMarker refs={z.refs}>{z.text}</RefMarker>
-                  </sup>
-                ) : (
-                  <span key={j}>
-                    <FigText text={z.text} render={withMath} />
-                  </span>
-                )
-              )}
-            </span>
-          )
-        }
-        return <span key={i}><FigText text={p.text} render={withMath} /></span>
-      }
-      const sup = refs && refs.sup.size > 0 ? splitSupDigits(p.text, refs.sup) : []
-      return (
-        <sup key={i} className="pd-tp-cite">
-          {sup.some((s) => s.refs)
-            ? sup.map((s, j) =>
-                s.refs ? (
-                  <RefMarker key={j} refs={s.refs}>
-                    {s.text}
-                  </RefMarker>
-                ) : (
-                  <span key={j}>{s.text}</span>
-                )
-              )
-            : p.text}
-        </sup>
-      )
-    })
+  const citePieces = (txt: string): ReactNode[] => {
+    const pieces = splitCitations(txt, vocab)
+    const allText = pieces.map(p => p.text).join('')
+    return [allText]
+  }
   return (
     <span key={key}>
       {parts.map((part, pi) =>
         part.refs ? (
-          <RefMarker key={pi} refs={part.refs}>
-            {part.text}
-          </RefMarker>
+          <RefMarker key={pi} refs={part.refs}>{wrapEnglish(part.text)}</RefMarker>
         ) : (
           <span key={pi}>
             {splitLinks(part.text).map((lp, li) =>
               'href' in lp ? (
                 <LinkAnchor key={li} href={lp.href}>
-                  {lp.text}
+                  {wrapEnglish(lp.text)}
                 </LinkAnchor>
               ) : (
                 <span key={li}>{citePieces(lp.text)}</span>

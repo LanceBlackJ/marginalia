@@ -1046,6 +1046,33 @@ def _remove_furniture(pages: list[_Page], body: float = 0.0) -> None:
 # ---------------------------------------------------------------- 主流程
 _PARSE_LOCK = threading.Lock()
 
+# 高置信度的英文段落开头短语：句内极少以大写开头出现，出现在句号后通常真的是新段落。
+# 用于拆分被 PDF 文字层误并到同一行内的两个段落（如 “…planning. To achieve”）。
+# 刻意只保留连接副词 + to-不定式：这些词在句内几乎总是小写，误拆风险最低。
+_PARA_OPENERS = frozenset({
+    "to achieve", "to address", "to solve", "to overcome", "to enable", "to allow",
+    "to reduce", "to improve", "to avoid", "to prevent", "to ensure",
+    "however", "therefore", "moreover", "furthermore", "nevertheless", "nonetheless",
+    "thus", "hence", "consequently", "accordingly",
+})
+
+
+def _find_internal_paragraph_split(text: str) -> tuple[str, str] | None:
+    """若一段文字内部包含两个段落（如 “…planning. To achieve” 挤在同一行），
+    在高置信度边界处拆分。只拆分句号后跟已知段落开头短语的情况，避免把
+    句内边界（如 “obstacle. Formally”）也误拆成新段落。"""
+    for m in re.finditer(r"[.!?。！？]\s+([A-Z][a-zA-Z]*(?:\s+[a-z]+)?)", text):
+        after = m.group(1).lower()
+        words = after.split()
+        first_word = words[0] if words else ""
+        first_two = " ".join(words[:2]) if len(words) >= 2 else ""
+        if first_word in _PARA_OPENERS or first_two in _PARA_OPENERS:
+            left = text[:m.start() + 1].rstrip()
+            right = text[m.end() - len(m.group(1)):].lstrip()
+            if len(left) >= 20 and len(right) >= 8:
+                return left, right
+    return None
+
 
 def parse_pdf(path: Path, ocr_pages: dict[int, list[layout.Span]] | None = None,
               layout_hints: dict[int, list[dict]] | None = None,
@@ -4139,6 +4166,10 @@ def _assemble(doc, pages: list[_Page], blocks: list[Block], body: float, meta_ra
         # 前后两块重新合成一个自然段。只对已经被判为 front、且左侧是
         # 足够长的完整英文句子时启用，不影响正常的作者/单位行。
         passage_parts: list[tuple[str, str]] = [(kind, text)]
+        if kind == "paragraph":
+            split = _find_internal_paragraph_split(text)
+            if split:
+                passage_parts = [(kind, split[0]), (kind, split[1])]
         if kind == "front" and len(text) >= 100:
             mixed = re.search(r"(?<![A-Za-z])\d{1,2}(?=[A-Z])", text)
             if mixed:

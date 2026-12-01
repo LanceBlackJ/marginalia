@@ -28,9 +28,20 @@ export function LinkAnchor({ href, children }: { href: string; children: ReactNo
  * 把文字里的链接渲染成超链接，其余文字交给 wrap 处理（例如行内数学、上标角标）。
  * 复制出去的仍是原文：链接的可见文字就是原文里的那一段，包括被拆开的空格。
  */
-export function Linkified({ text, wrap }: { text: string; wrap?: (s: string) => ReactNode }) {
-  const pieces = splitLinks(text)
-  if (pieces.length === 1 && !('href' in pieces[0])) return <>{wrap ? wrap(text) : text}</>
+export function Linkified({ text, wrap }: { text: ReactNode; wrap?: (s: string) => ReactNode }) {
+  if (Array.isArray(text)) {
+    return (
+      <>
+        {text.map((node, i) =>
+          typeof node === 'string'
+            ? <Linkified key={i} text={node} wrap={wrap} />
+            : <span key={i}>{node}</span>
+        )}
+      </>
+    )
+  }
+  const pieces = splitLinks(text as string)
+  if (pieces.length === 1 && !('href' in pieces[0])) return <>{wrap ? wrap(text as string) : text}</>
   return (
     <>
       {pieces.map((p, i) =>

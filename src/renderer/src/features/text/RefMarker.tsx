@@ -5,6 +5,11 @@ import './references.css'
 /**
  * 正文里的引用标记（只有后端确认能映射到参考文献的才会渲染成它）：
  * 点击弹出轻量浮层，右键（或键盘菜单键 / Shift+F10）打开菜单，Enter 打开浮层。多个编号时点哪个对应哪个编号。
+ *
+ * 用 span 而非 button：button 元素即使用 display:inline，其内部长文本
+ * （如 "(Brown et al., 2020; Chowdhery et al., 2022; ...)"）仍可能无法
+ * 在空格处自然断行，导致行末撑开巨大空白。span 是纯 inline 元素，
+ * 文本可以在任何空格处断行，同时通过 role="button" 保持可访问性。
  */
 export function RefMarker({ refs, sup, children }: { refs: number[]; sup?: boolean; children: ReactNode }) {
   const openPopover = useRefStore((s) => s.openPopover)
@@ -17,17 +22,17 @@ export function RefMarker({ refs, sup, children }: { refs: number[]; sup?: boole
   }
   const label = refs.length === 1 ? `参考文献 ${refs[0]}` : `参考文献 ${refs[0]} 到 ${refs[refs.length - 1]}`
 
-  const onClick = (e: MouseEvent<HTMLButtonElement>): void => {
+  const onClick = (e: MouseEvent<HTMLElement>): void => {
     e.stopPropagation()
     const r = e.currentTarget.getBoundingClientRect()
     openPopover(refs, { left: r.left, right: r.right, top: r.top, bottom: r.bottom })
   }
-  const onContextMenu = (e: MouseEvent<HTMLButtonElement>): void => {
+  const onContextMenu = (e: MouseEvent<HTMLElement>): void => {
     e.preventDefault()
     e.stopPropagation()
     openMenu(refs, e.clientX, e.clientY)
   }
-  const onKeyDown = (e: KeyboardEvent<HTMLButtonElement>): void => {
+  const onKeyDown = (e: KeyboardEvent<HTMLElement>): void => {
     if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
       e.preventDefault()
       const r = e.currentTarget.getBoundingClientRect()
@@ -35,9 +40,10 @@ export function RefMarker({ refs, sup, children }: { refs: number[]; sup?: boole
     }
   }
   return (
-    <button
-      type="button"
+    <span
       className={sup ? 'pd-ref pd-ref--sup' : 'pd-ref'}
+      role="button"
+      tabIndex={0}
       aria-label={label}
       aria-haspopup="dialog"
       onMouseEnter={(e) => onEnter(e.currentTarget)}
@@ -48,8 +54,12 @@ export function RefMarker({ refs, sup, children }: { refs: number[]; sup?: boole
       onContextMenu={onContextMenu}
       onKeyDown={onKeyDown}
     >
-      {children}
-    </button>
+      {typeof children === 'string'
+        ? children.split(/(\s+)/).map((word, i) => (
+            <span key={i}>{word}</span>
+          ))
+        : children}
+    </span>
   )
 }
 
